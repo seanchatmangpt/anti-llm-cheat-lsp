@@ -33,6 +33,7 @@ use crate::{
     virtual_docs::{
         checkpoint_status, failset, forbidden_implications, ggen_render, lsif06_matrix,
         lsp318_full_matrix, lsp318_matrix, ocel_export, process_model, receipt_ledger,
+        srve_lifecycle,
     },
 };
 
@@ -388,6 +389,8 @@ impl LanguageServer for AntiLlmServer {
                 let diags = engine::evaluate_diagnostics(&obs);
                 process_model::render(&diags)
             }
+            "srve://lifecycle-matrix" => srve_lifecycle::generate_lifecycle_matrix_markdown(),
+            "anti-llm://react-admissibility" => srve_lifecycle::generate_react_admissibility_markdown(),
             // ggen:// virtual document — render a ggen artifact for the ontology
             // URI embedded in the `ggen://` path; never written to disk. The
             // ontology symbol is whatever follows `ggen://`.

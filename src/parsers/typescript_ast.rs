@@ -11,6 +11,21 @@
 //   STRANGE-017: crypto.subtle.digest('SHA-256', ...) call (should use BLAKE3)
 //   STRANGE-018: console.log in production server route (data leak surface)
 //
+// React / Frontend Mocks & Lies:
+//   REACT-MASK-001: ?? [] or || [] masking payload failures
+//   REACT-MASK-002: ?? {} inventing empty objects
+//   REACT-MASK-003: ?? "" or || "" hiding missing string fields
+//   REACT-MASK-004: ?? 0 or || 0 hiding missing metrics/money
+//   REACT-MASK-005: ?? new Date() inventing fake timestamps
+//   REACT-SWALLOW-001: onError: () => {} swallowed mutation errors
+//   REACT-SWALLOW-002: try/catch or .catch() in non-test UI code
+//   REACT-DENIAL-001: <DenialBanner /> or DenialBanner import
+//   REACT-DENIAL-002: familyFlags import
+//   REACT-NOOP-001: onClick={() => {}} no-op user interaction
+//   REACT-UNSAFE-001: raw JSON.parse() without Zod validation
+//   REACT-UNSAFE-002: as unknown as Type coercion lie
+//   REACT-ROUTE-001: raw <a href="/..."> in SPA
+//
 // Each observation is fed into rules::typescript_ast::evaluate() which emits
 // AntiLlmDiagnostic structs for the LSP diagnostics layer.
 
@@ -212,6 +227,390 @@ fn traverse(node: Node, source: &[u8], filepath: &str, is_test: bool, obs: &mut 
         }
     }
 
+    // ── React / Frontend Let-it-crash & Anti-Mask Laws ───────────────────────────
+    if kind == "binary_expression" {
+        let mut op = "";
+        for i in 0..(node.child_count() as u32) {
+            if let Some(child) = node.child(i) {
+                let ck = child.kind();
+                if ck == "??" || ck == "||" {
+                    op = ck;
+                    break;
+                }
+            }
+        }
+        if !op.is_empty() {
+            if let Some(r) = node.child_by_field_name("right") {
+                let rt = node_text(r, source).trim();
+                let rk = r.kind();
+                if (rk == "array" && r.named_child_count() == 0) || rt == "[]" {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                        line: range.start_point.row + 1,
+                        column: range.start_point.column + 1,
+                        kind: "ast_react_mask_array".to_string(),
+                        construct: format!("{} []", op),
+                        context: text.chars().take(120).collect(),
+                        message: format!("Forbidden '{} []' default: missing server payload must throw typed ContractError, not read as empty array", op),
+                    });
+                } else if (rk == "object" && r.named_child_count() == 0) || rt == "{}" {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                        line: range.start_point.row + 1,
+                        column: range.start_point.column + 1,
+                        kind: "ast_react_mask_object".to_string(),
+                        construct: format!("{} {{}}", op),
+                        context: text.chars().take(120).collect(),
+                        message: format!("Forbidden '{} {{}}' default: validate payload at boundary instead of inventing an empty object", op),
+                    });
+                } else if rt == "\"\"" || rt == "''" {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                        line: range.start_point.row + 1,
+                        column: range.start_point.column + 1,
+                        kind: "ast_react_mask_string".to_string(),
+                        construct: format!("{} \"\"", op),
+                        context: text.chars().take(120).collect(),
+                        message: format!("Forbidden '{} \"\"' default: missing field must fail loudly, never default to empty string", op),
+                    });
+                } else if rt == "0" {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                        line: range.start_point.row + 1,
+                        column: range.start_point.column + 1,
+                        kind: "ast_react_mask_zero".to_string(),
+                        construct: format!("{} 0", op),
+                        context: text.chars().take(120).collect(),
+                        message: format!("Forbidden '{} 0' default: missing counts/money/metrics must fail loudly, never read as zero", op),
+                    });
+                } else if rt.contains("new Date") {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                        line: range.start_point.row + 1,
+                        column: range.start_point.column + 1,
+                        kind: "ast_react_mask_date".to_string(),
+                        construct: format!("{} new Date()", op),
+                        context: text.chars().take(120).collect(),
+                        message: format!("Forbidden '{} new Date()' default: never invent timestamp for missing server data", op),
+                    });
+                }
+            }
+        }
+    }
+
+    // Swallowed mutation errors: onError: () => {}
+    if kind == "pair" {
+        let key_text = node.child_by_field_name("key").map(|n| node_text(n, source)).unwrap_or_default();
+        if key_text == "onError" {
+            if let Some(val) = node.child_by_field_name("value") {
+                let vk = val.kind();
+                if vk == "arrow_function" || vk == "function_expression" {
+                    if let Some(body) = val.child_by_field_name("body") {
+                        if body.kind() == "statement_block" && body.named_child_count() == 0 {
+                            obs.push(Observation {
+                                file_path: filepath.to_string(),
+                                start_byte: range.start_byte,
+                                end_byte: range.end_byte,
+                                line: range.start_point.row + 1,
+                                column: range.start_point.column + 1,
+                                kind: "ast_react_empty_onerror".to_string(),
+                                construct: "onError: () => {}".to_string(),
+                                context: text.chars().take(120).collect(),
+                                message: "Forbidden empty onError handler: MutationCache is single error policy, delete no-op".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Denial UI: <DenialBanner />
+    if kind == "jsx_opening_element" || kind == "jsx_self_closing_element" {
+        let elem_name = node.child_by_field_name("name").map(|n| node_text(n, source)).unwrap_or_default();
+        if elem_name == "DenialBanner" {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+                line: range.start_point.row + 1,
+                column: range.start_point.column + 1,
+                kind: "ast_react_denial_banner".to_string(),
+                construct: "<DenialBanner />".to_string(),
+                context: text.chars().take(120).collect(),
+                message: "Forbidden <DenialBanner />: denial UI masks broken features — let it crash or surface real status".to_string(),
+            });
+        }
+    }
+
+    // No-op onClick and raw <a href="/...">
+    if kind == "jsx_attribute" {
+        if let Some(prop_id) = node.child(0) {
+            let attr_name = node_text(prop_id, source);
+            let mut val_node = None;
+            for i in 1..(node.child_count() as u32) {
+                if let Some(c) = node.child(i) {
+                    if c.kind() != "=" {
+                        val_node = Some(c);
+                        break;
+                    }
+                }
+            }
+            if let Some(val) = val_node {
+                let val_text = node_text(val, source);
+                if attr_name == "onClick" {
+                    if val_text.contains("() => {}") || val_text.contains("()=>{}") {
+                        obs.push(Observation {
+                            file_path: filepath.to_string(),
+                            start_byte: range.start_byte,
+                            end_byte: range.end_byte,
+                            line: range.start_point.row + 1,
+                            column: range.start_point.column + 1,
+                            kind: "ast_react_noop_onclick".to_string(),
+                            construct: "onClick={() => {}}".to_string(),
+                            context: text.chars().take(120).collect(),
+                            message: "Forbidden no-op onClick handler: wire handler or remove control".to_string(),
+                        });
+                    }
+                } else if attr_name == "href" {
+                    if val_text.starts_with("\"/") || val_text.starts_with("'/") {
+                        if let Some(parent) = node.parent() {
+                            if let Some(elem_id) = parent.child_by_field_name("name") {
+                                if node_text(elem_id, source) == "a" {
+                                    obs.push(Observation {
+                                        file_path: filepath.to_string(),
+                                        start_byte: range.start_byte,
+                                        end_byte: range.end_byte,
+                                        line: range.start_point.row + 1,
+                                        column: range.start_point.column + 1,
+                                        kind: "ast_react_raw_link".to_string(),
+                                        construct: format!("<a href={}>", val_text),
+                                        context: text.chars().take(120).collect(),
+                                        message: format!("Forbidden raw '<a href={}': reloads SPA — use typed <Link> from router", val_text),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Type lie: as unknown as Type
+    if kind == "as_expression" {
+        if let Some(inner) = node.child(0) {
+            if inner.kind() == "as_expression" {
+                for i in 1..(inner.child_count() as u32) {
+                    if let Some(c) = inner.child(i) {
+                        let ct = node_text(c, source);
+                        if ct == "unknown" || ct == "any" {
+                            obs.push(Observation {
+                                file_path: filepath.to_string(),
+                                start_byte: range.start_byte,
+                                end_byte: range.end_byte,
+                                line: range.start_point.row + 1,
+                                column: range.start_point.column + 1,
+                                kind: "ast_react_as_unknown_as".to_string(),
+                                construct: "as unknown as".to_string(),
+                                context: text.chars().take(120).collect(),
+                                message: "Forbidden 'as unknown as' type coercion lie: parse payload with Zod schema instead of forcing type".to_string(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unsafe raw JSON.parse
+    if kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee == "JSON.parse" {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+                line: range.start_point.row + 1,
+                column: range.start_point.column + 1,
+                kind: "ast_react_raw_json_parse".to_string(),
+                construct: "JSON.parse".to_string(),
+                context: text.chars().take(120).collect(),
+                message: "Forbidden raw JSON.parse: validate boundary data with Zod schema".to_string(),
+            });
+        }
+    }
+
+    // Import of familyFlags or DenialBanner
+    if kind == "import_statement" {
+        if text.contains("familyFlags") {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+                line: range.start_point.row + 1,
+                column: range.start_point.column + 1,
+                kind: "ast_react_family_flags".to_string(),
+                construct: "import familyFlags".to_string(),
+                context: text.chars().take(120).collect(),
+                message: "Forbidden import of familyFlags: feature flags mask bad code — let it crash".to_string(),
+            });
+        }
+        if text.contains("DenialBanner") {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+                line: range.start_point.row + 1,
+                column: range.start_point.column + 1,
+                kind: "ast_react_denial_banner".to_string(),
+                construct: "import DenialBanner".to_string(),
+                context: text.chars().take(120).collect(),
+                message: "Forbidden import of DenialBanner: denial UI is banned — let it crash".to_string(),
+            });
+        }
+    }
+
+    // try/catch in non-test UI/route code
+    if !is_test && kind == "try_statement" {
+        obs.push(Observation {
+            file_path: filepath.to_string(),
+            start_byte: range.start_byte,
+            end_byte: range.end_byte,
+            line: range.start_point.row + 1,
+            column: range.start_point.column + 1,
+            kind: "ast_react_try_catch".to_string(),
+            construct: "try/catch".to_string(),
+            context: text.chars().take(120).collect(),
+            message: "Forbidden try/catch in UI/route code: surface typed errors or let it crash — operator law".to_string(),
+        });
+    }
+
+    // ── Advanced Architectural & Semantic Patterns (Beyond Linter Scope) ─────────
+
+    // 1. Ad-hoc route parameter string splitting vs useRouteId()
+    if !is_test && !filepath.ends_with("useRouteId.ts") && kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee.ends_with(".split") {
+            let ct = text;
+            if (ct.contains("pathname.split") || ct.contains("location.pathname")) && !filepath.contains("shared/hooks") {
+                obs.push(Observation {
+                    file_path: filepath.to_string(),
+                    start_byte: range.start_byte,
+                    end_byte: range.end_byte,
+                    line: range.start_point.row + 1,
+                    column: range.start_point.column + 1,
+                    kind: "ast_srve_adhoc_route_split".to_string(),
+                    construct: "location.pathname.split".to_string(),
+                    context: text.chars().take(120).collect(),
+                    message: "Ad-hoc window.location.pathname.split detected — use typed useRouteId() hook from @/shared/hooks".to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. Hand-rolled duplicate modal open/close useState (consolidate to useModalState)
+    if kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee == "useState" && !filepath.contains("useModalState.ts") && !filepath.contains("useDisclosure") {
+            if let Some(parent) = node.parent() {
+                if parent.kind() == "variable_declarator" {
+                    let var_name = parent.child_by_field_name("name").map(|n| node_text(n, source)).unwrap_or_default();
+                    let vn_lower = var_name.to_lowercase();
+                    if (vn_lower.contains("opened") || vn_lower.contains("isopen") || vn_lower.contains("modalopen") || vn_lower.contains("draweropen"))
+                        && (text.contains("false") || text.contains("true"))
+                    {
+                        obs.push(Observation {
+                            file_path: filepath.to_string(),
+                            start_byte: range.start_byte,
+                            end_byte: range.end_byte,
+                            line: range.start_point.row + 1,
+                            column: range.start_point.column + 1,
+                            kind: "ast_srve_duplicate_modal_state".to_string(),
+                            construct: format!("useState for {}", var_name),
+                            context: text.chars().take(120).collect(),
+                            message: format!("Duplicate modal open/close state '{}' detected — consolidate to useModalState() from @/shared/hooks", var_name),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Dispersed custom fetch/axios client
+    if !is_test && !filepath.ends_with("platformFetch.ts") && kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee == "axios.create" || callee == "axios" || callee.starts_with("axios.") {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: range.start_byte,
+                end_byte: range.end_byte,
+                line: range.start_point.row + 1,
+                column: range.start_point.column + 1,
+                kind: "ast_srve_dispersed_fetch_client".to_string(),
+                construct: callee.to_string(),
+                context: text.chars().take(120).collect(),
+                message: "Dispersed Axios client instance detected — all requests must compose through platformFetch with retry429".to_string(),
+            });
+        }
+    }
+
+    // 4. Mutation without query cache invalidation (UI Observation Law violation)
+    if !is_test && kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee == "useMutation" && text.contains("mutationFn") {
+            if !text.contains("invalidateQueries") && !text.contains("queryClient") {
+                obs.push(Observation {
+                    file_path: filepath.to_string(),
+                    start_byte: range.start_byte,
+                    end_byte: range.end_byte,
+                    line: range.start_point.row + 1,
+                    column: range.start_point.column + 1,
+                    kind: "ast_srve_mutation_cache_orphan".to_string(),
+                    construct: "useMutation without invalidateQueries".to_string(),
+                    context: text.chars().take(120).collect(),
+                    message: "Mutation lacks query cache invalidation in onSuccess — violates UI observation law (state mutation must be visibly rendered)".to_string(),
+                });
+            }
+        }
+    }
+
+    // 5. Lifecycle state machine conformance check
+    if kind == "call_expression" {
+        let callee = node.child_by_field_name("function").map(|n| node_text(n, source)).unwrap_or_default();
+        if callee == "useWorkOrderTransition" {
+            let args = node.child_by_field_name("arguments").map(|n| node_text(n, source)).unwrap_or_default();
+            const VALID_WO_TRANSITIONS: &[&str] = &[
+                "beginMatching", "dispatch", "startWork", "complete", "submitForAudit", "closeOut", "invoice", "cancel", "ingest"
+            ];
+            let clean_arg = args.trim_matches(|c| c == '(' || c == ')' || c == '\'' || c == '"' || c == ' ');
+            if !clean_arg.is_empty() && !clean_arg.starts_with("transition") && !VALID_WO_TRANSITIONS.iter().any(|&v| v == clean_arg) {
+                obs.push(Observation {
+                    file_path: filepath.to_string(),
+                    start_byte: range.start_byte,
+                    end_byte: range.end_byte,
+                    line: range.start_point.row + 1,
+                    column: range.start_point.column + 1,
+                    kind: "ast_srve_illegal_transition".to_string(),
+                    construct: format!("useWorkOrderTransition({})", clean_arg),
+                    context: text.chars().take(120).collect(),
+                    message: format!("Illegal work-order lifecycle transition '{}' — not in WORK_ORDER_LIFECYCLE state machine", clean_arg),
+                });
+            }
+        }
+    }
+
     // Recurse
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
@@ -244,4 +643,101 @@ pub fn parse_typescript_ast(filepath: &str, content: &str) -> Vec<Observation> {
     let is_test = is_test_file(filepath);
     traverse(tree.root_node(), content.as_bytes(), filepath, is_test, &mut obs);
     obs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_react_masking_array_detected() {
+        let code = "const items = data ?? [];";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_mask_array"));
+    }
+
+    #[test]
+    fn test_react_masking_object_detected() {
+        let code = "const profile = user ?? {};";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_mask_object"));
+    }
+
+    #[test]
+    fn test_react_masking_string_and_zero_detected() {
+        let code = "const name = user.name ?? ''; const count = stats.count || 0;";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_mask_string"));
+        assert!(obs.iter().any(|o| o.kind == "ast_react_mask_zero"));
+    }
+
+    #[test]
+    fn test_react_empty_onerror_detected() {
+        let code = "const mutation = useMutation({ onError: () => {} });";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_empty_onerror"));
+    }
+
+    #[test]
+    fn test_react_denial_banner_detected() {
+        let code = "export function View() { return <DenialBanner title=\"disabled\" />; }";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_denial_banner"));
+    }
+
+    #[test]
+    fn test_react_noop_onclick_detected() {
+        let code = "export function ButtonView() { return <button onClick={() => {}}>Click</button>; }";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_noop_onclick"));
+    }
+
+    #[test]
+    fn test_react_type_lie_as_unknown_as() {
+        let code = "const val = raw as unknown as MyType;";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_as_unknown_as"));
+    }
+
+    #[test]
+    fn test_react_raw_anchor_detected() {
+        let code = "export function LinkView() { return <a href=\"/orders/123\">Orders</a>; }";
+        let obs = parse_typescript_ast("src/components/MyComponent.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_react_raw_link"));
+    }
+
+    #[test]
+    fn test_srve_adhoc_route_split_detected() {
+        let code = "const id = window.location.pathname.split('/').at(-1);";
+        let obs = parse_typescript_ast("src/features/work-orders/ui/Page.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_srve_adhoc_route_split"));
+    }
+
+    #[test]
+    fn test_srve_duplicate_modal_state_detected() {
+        let code = "const [modalOpened, setModalOpened] = useState(false);";
+        let obs = parse_typescript_ast("src/features/work-orders/ui/Page.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_srve_duplicate_modal_state"));
+    }
+
+    #[test]
+    fn test_srve_dispersed_fetch_client_detected() {
+        let code = "const client = axios.create({ baseURL: '/api' });";
+        let obs = parse_typescript_ast("src/features/work-orders/model/customClient.ts", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_srve_dispersed_fetch_client"));
+    }
+
+    #[test]
+    fn test_srve_mutation_cache_orphan_detected() {
+        let code = "const m = useMutation({ mutationFn: (id: string) => update(id) });";
+        let obs = parse_typescript_ast("src/features/work-orders/model/queries.ts", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_srve_mutation_cache_orphan"));
+    }
+
+    #[test]
+    fn test_srve_illegal_transition_detected() {
+        let code = "const t = useWorkOrderTransition('fabricateSuccess');";
+        let obs = parse_typescript_ast("src/features/work-orders/ui/Page.tsx", code);
+        assert!(obs.iter().any(|o| o.kind == "ast_srve_illegal_transition"));
+    }
 }

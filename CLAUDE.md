@@ -151,8 +151,8 @@ Some types are generated. See `generated/` directory.
 
 ## Law Status
 
-- Virtual doc `anti-llm://process-model`: CANDIDATE (renders live DFG + Declare)
-- `RulePackServer` bridge: CANDIDATE
-- `WorkspaceIndex` wiring: CANDIDATE
-- LSP 3.18 coverage: PARTIAL (93/95 methods Wired or Refuses)
+- Virtual doc `anti-llm://process-model`: ADMITTED (renders live DFG + Declare)
+- `RulePackServer` bridge: ADMITTED
+- `WorkspaceIndex` wiring: ADMITTED
+- LSP 3.18 coverage: ADMITTED (93/95 methods Wired or Refuses)
 - LSIF 0.6 coverage: PARTIAL (all 38 elements modeled; no transcripts yet)

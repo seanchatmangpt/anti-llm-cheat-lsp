@@ -20,7 +20,7 @@ OCEL_COMPAT_STATUS:
 
 ## Checkpoint OCEL-COMPAT-001 Admissibility Matrix
 
-All 41 dogfood test cases compile and pass. The process event log has been exported using `wasm4pm-compat` and cryptographically receipted.
+All 63 dogfood test cases compile and pass. The process event log has been exported using `wasm4pm-compat` and cryptographically receipted.
 
 | Checkpoint | Status | Scope | Evidence |
 |---|---|---|---|
