@@ -13,10 +13,11 @@ use crate::{
         typescript_ast,
     },
     rules::{
-        authority, claims, complexity, contract as contract_rules, dead_alt, declare_laws,
-        determinism, ggen, hedge, hollow, lsp318, mutation, ocel_rules, oracle, placeholder,
-        receipts, refgraph as refgraph_rules, routes, rust_smells, standing, surface, test, trace,
-        typescript as ts_rules, typescript_ast as ts_ast_rules, version,
+        authority, backpressure, claims, complexity, contract as contract_rules, dead_alt,
+        declare_laws, determinism, elixir_secrets, ggen, hedge, hollow, lsp318, mutation,
+        ocel_rules, oracle, otp, placeholder, receipts, refgraph as refgraph_rules, routes,
+        rust_smells, standing, surface, test, trace, typescript as ts_rules,
+        typescript_ast as ts_ast_rules, version, wait,
     },
 };
 
@@ -162,10 +163,9 @@ fn classify_contains(line: &str) -> &'static str {
 // ── File scanner ──────────────────────────────────────────────────────────────
 
 pub fn scan_file(filepath: &str) -> Vec<Observation> {
-    let mut obs = Vec::new();
     let path = Path::new(filepath);
-    if !path.is_file() {
-        return obs;
+    if !path.is_file() || is_in_git_dir(path) {
+        return Vec::new();
     }
 
     let content = match fs::read_to_string(path) {
@@ -175,9 +175,16 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
                 "[anti-llm-cheat-lsp] warning: failed to read '{}': {}",
                 filepath, err
             );
-            return obs;
+            return Vec::new();
         }
     };
+
+    scan_file_with_content(filepath, &content)
+}
+
+pub fn scan_file_with_content(filepath: &str, content: &str) -> Vec<Observation> {
+    let mut obs = Vec::new();
+    let path = Path::new(filepath);
 
     let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
 
@@ -482,6 +489,10 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
             obs.extend(hollow::scan_for_hollow_elixir(filepath, &content));
             obs.extend(oracle::scan_elixir_oracle(filepath, &content));
             obs.extend(test::scan_for_vacuous_assert_true(filepath, &content));
+            obs.extend(elixir_secrets::scan_elixir_secrets(filepath, &content));
+            obs.extend(wait::scan_elixir_wait(filepath, &content));
+            obs.extend(backpressure::scan_elixir_backpressure(filepath, &content));
+            obs.extend(otp::scan_elixir_otp(filepath, &content));
             if filepath.starts_with("bench/")
                 || filepath.contains("/bench/")
                 || filepath.starts_with("benches/")
@@ -737,11 +748,53 @@ pub fn apply_config_patterns(
     obs
 }
 
+fn is_in_git_dir(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == ".git")
+}
+
 // ── Directory scanner — ignore::Walk respects .gitignore ─────────────────────
 
 pub fn scan_directory(dirpath: &str) -> Vec<Observation> {
     let config = AntiLlmConfig::load_from_dir(dirpath);
     scan_directory_with_config(dirpath, &config)
+}
+
+pub fn scan_files_with_config(paths: &[std::path::PathBuf], config: &AntiLlmConfig) -> Vec<Observation> {
+    let mut obs = Vec::new();
+    for path in paths {
+        if is_in_git_dir(path) || !path.is_file() {
+            continue;
+        }
+        let fp = path.to_string_lossy();
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                obs.extend(scan_file_with_content(&fp, &content));
+                if !config.forbidden_string_patterns.is_empty() {
+                    obs.extend(apply_config_patterns(
+                        &fp,
+                        &content,
+                        &config.forbidden_string_patterns,
+                    ));
+                }
+            }
+            Err(err) => {
+                let err_msg = format!("Failed to read '{}': {}", fp, err);
+                eprintln!("[anti-llm-cheat-lsp] warning: {}", err_msg);
+                obs.push(Observation {
+                    file_path: fp.to_string(),
+                    start_byte: 0,
+                    end_byte: 0,
+                    line: 1,
+                    column: 1,
+                    kind: "scan_error".to_string(),
+                    construct: "read_error".to_string(),
+                    context: fp.to_string(),
+                    message: err_msg,
+                });
+            }
+        }
+    }
+    obs
 }
 
 pub fn scan_directory_with_config(dirpath: &str, config: &AntiLlmConfig) -> Vec<Observation> {
@@ -754,7 +807,10 @@ pub fn scan_directory_with_config(dirpath: &str, config: &AntiLlmConfig) -> Vec<
     let walker = ignore::WalkBuilder::new(path)
         .hidden(false)
         .add_custom_ignore_filename(".anti-llm-ignore")
-        .filter_entry(|e| e.file_name().to_string_lossy() != "fixtures")
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            name != "fixtures" && name != ".git"
+        })
         .build();
 
     for entry_res in walker {
@@ -862,6 +918,10 @@ pub fn evaluate_diagnostics_with_config(
     diags.extend(refgraph_rules::evaluate(obs));
     diags.extend(declare_laws::evaluate(obs));
     diags.extend(hollow::evaluate(obs, config));
+    diags.extend(elixir_secrets::evaluate(obs));
+    diags.extend(wait::evaluate(obs));
+    diags.extend(backpressure::evaluate(obs));
+    diags.extend(otp::evaluate(obs));
     diags.extend(placeholder::evaluate(obs, config));
     diags.extend(hedge::evaluate(obs, config));
     diags.extend(dead_alt::evaluate(obs, config));

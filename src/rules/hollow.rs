@@ -166,6 +166,7 @@ pub fn scan_for_hollow_ts(filepath: &str, content: &str) -> Vec<Observation> {
             }
         }
     }
+    obs.sort_by_key(|o| o.line);
     obs
 }
 
@@ -180,139 +181,253 @@ pub fn scan_for_hollow_tera(filepath: &str, content: &str) -> Vec<Observation> {
             }
         }
     }
+    obs.sort_by_key(|o| o.line);
     obs
 }
 
-fn is_elixir_wildcard_ident(token: &str) -> bool {
-    token.starts_with('_') && token.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-/// Tokenize Elixir source after stripping `#` line comments (preserving string literals
-/// as opaque tokens so `#` inside strings does not truncate code and text inside strings
-/// never matches `rescue`/`catch`).
-fn tokenize_elixir_code(content: &str) -> Vec<(String, usize)> {
-    let mut tokens = Vec::new();
+/// Strip `#` line comments and double-quoted string literal contents from Elixir
+/// source while preserving `#{...}` interpolation code and newlines so byte
+/// offsets map cleanly to 1-based line numbers.
+pub(crate) fn strip_elixir_comments_and_strings(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
     let mut in_string = false;
     let mut escape = false;
+    let mut interp_depth: usize = 0;
 
-    for (line_idx, line) in content.lines().enumerate() {
-        let line_num = line_idx + 1;
+    for line in content.split('\n') {
         let bytes = line.as_bytes();
         let mut i = 0;
-
         while i < bytes.len() {
             let b = bytes[i];
-
-            if in_string {
+            if in_string && interp_depth == 0 {
                 if escape {
                     escape = false;
                 } else if b == b'\\' {
                     escape = true;
+                } else if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    interp_depth = 1;
+                    out.push(' ');
+                    i += 2;
+                    continue;
                 } else if b == b'"' {
                     in_string = false;
+                    out.push('"');
                 }
                 i += 1;
                 continue;
             }
-
-            if b == b'#' {
+            if interp_depth > 0 {
+                if b == b'{' {
+                    interp_depth += 1;
+                } else if b == b'}' {
+                    interp_depth -= 1;
+                    if interp_depth == 0 {
+                        out.push(' ');
+                        i += 1;
+                        continue;
+                    }
+                }
+            } else if b == b'#' {
                 break;
-            }
-
-            if b == b'"' {
+            } else if b == b'"' {
                 in_string = true;
-                tokens.push(("\"\"".to_string(), line_num));
+                out.push('"');
                 i += 1;
                 continue;
             }
-
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-
-            if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
-                tokens.push(("->".to_string(), line_num));
-                i += 2;
-                continue;
-            }
-
-            if b == b',' {
-                tokens.push((",".to_string(), line_num));
-                i += 1;
-                continue;
-            }
-
-            if b == b':' {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                tokens.push((line[start..i].to_string(), line_num));
-                continue;
-            }
-
-            if b.is_ascii_alphabetic() || b == b'_' {
-                let start = i;
-                i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric()
-                        || bytes[i] == b'_'
-                        || bytes[i] == b'?'
-                        || bytes[i] == b'!')
-                {
-                    i += 1;
-                }
-                tokens.push((line[start..i].to_string(), line_num));
-                continue;
-            }
-
-            let ch = line[i..].chars().next().unwrap();
-            tokens.push((ch.to_string(), line_num));
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
             i += ch.len_utf8();
         }
+        out.push('\n');
     }
-
-    tokens
+    if !content.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    out
 }
 
-/// Scan Elixir (`.ex`/`.exs`) files for comment-stripped multiline silent-swallow
-/// patterns (`ANTI-LLM-HOLLOW-015`):
-/// - `rescue _[ident]* -> :ok`
-/// - `catch _[ident]*, _[ident]* -> :ok`
+fn byte_offset_to_line(text: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(text.len());
+    text[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+/// Scan Elixir (`.ex`/`.exs`) files for silent-swallow and error-masking patterns:
+/// - `ANTI-LLM-HOLLOW-015`: `rescue _[name] -> :ok` / `catch _[name], _[name] -> :ok`
+/// - `ANTI-LLM-HOLLOW-017`: broad untyped `rescue`/`catch` returning `%{}`/`[]`/`nil`/`false`
+/// - `ANTI-LLM-HOLLOW-018`: broad untyped `rescue`/`catch` returning HTTP `400`/`401` or `:unauthorized`/`:bad_request`
+/// - `ANTI-LLM-HOLLOW-019`: `handle_info`/`handle_call` matching `:port_closed`/`:corrupt_*` returning `{:noreply, ...}`
+/// - `ANTI-LLM-HOLLOW-021`: `def init(` `try/rescue/catch` returning `{:ok, empty}`
 pub fn scan_for_hollow_elixir(filepath: &str, content: &str) -> Vec<Observation> {
     if !(filepath.ends_with(".ex") || filepath.ends_with(".exs")) {
         return Vec::new();
     }
 
-    let lines: Vec<&str> = content.lines().collect();
-    let tokens = tokenize_elixir_code(content);
+    static RE_RESCUE_OK: OnceLock<Regex> = OnceLock::new();
+    static RE_CATCH_OK: OnceLock<Regex> = OnceLock::new();
+    static RE_RESCUE_EMPTY: OnceLock<Regex> = OnceLock::new();
+    static RE_CATCH_EMPTY: OnceLock<Regex> = OnceLock::new();
+    static RE_RESCUE_UNTYPED: OnceLock<Regex> = OnceLock::new();
+    static RE_CATCH_UNTYPED: OnceLock<Regex> = OnceLock::new();
+    static RE_OK_EMPTY: OnceLock<Regex> = OnceLock::new();
+
+    let re_rescue_ok = RE_RESCUE_OK.get_or_init(|| {
+        Regex::new(r"\brescue\s+_[a-zA-Z0-9_]*\s*->\s*:ok\b").expect("static regex: rescue ok")
+    });
+    let re_catch_ok = RE_CATCH_OK.get_or_init(|| {
+        Regex::new(r"\bcatch\s+_[a-zA-Z0-9_]*\s*,\s*_[a-zA-Z0-9_]*\s*->\s*:ok\b")
+            .expect("static regex: catch ok")
+    });
+    let re_rescue_empty = RE_RESCUE_EMPTY.get_or_init(|| {
+        Regex::new(r"\brescue\s+(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*->\s*(%\{\}|\[\]|nil\b|false\b)")
+            .expect("static regex: rescue empty")
+    });
+    let re_catch_empty = RE_CATCH_EMPTY.get_or_init(|| {
+        Regex::new(r"\bcatch\s+(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*,\s*(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*->\s*(%\{\}|\[\]|nil\b|false\b)")
+            .expect("static regex: catch empty")
+    });
+    let re_rescue_untyped = RE_RESCUE_UNTYPED.get_or_init(|| {
+        Regex::new(r"\brescue\s+(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*->")
+            .expect("static regex: rescue untyped")
+    });
+    let re_catch_untyped = RE_CATCH_UNTYPED.get_or_init(|| {
+        Regex::new(r"\bcatch\s+(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*,\s*(?:_[a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_]*)\s*->")
+            .expect("static regex: catch untyped")
+    });
+    let re_ok_empty = RE_OK_EMPTY.get_or_init(|| {
+        Regex::new(r"\{:ok,\s*(%\{\}|\[\]|nil\b)").expect("static regex: ok empty")
+    });
+
+    let orig_lines: Vec<&str> = content.lines().collect();
+    let stripped = strip_elixir_comments_and_strings(content);
+    let stripped_lines: Vec<&str> = stripped.lines().collect();
     let mut obs = Vec::new();
 
-    for i in 0..tokens.len() {
-        let (tok, line_num) = &tokens[i];
-        let context = lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+    // HOLLOW-015: rescue _* -> :ok / catch _*, _* -> :ok
+    for m in re_rescue_ok.find_iter(&stripped) {
+        let line_num = byte_offset_to_line(&stripped, m.start());
+        let ctx = orig_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+        obs.push(make_hollow_obs(filepath, line_num, "rescue _ -> :ok", ctx));
+    }
+    for m in re_catch_ok.find_iter(&stripped) {
+        let line_num = byte_offset_to_line(&stripped, m.start());
+        let ctx = orig_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+        obs.push(make_hollow_obs(filepath, line_num, "catch _, _ -> :ok", ctx));
+    }
 
-        if tok == "rescue"
-            && i + 3 < tokens.len()
-            && is_elixir_wildcard_ident(&tokens[i + 1].0)
-            && tokens[i + 2].0 == "->"
-            && tokens[i + 3].0 == ":ok"
-        {
-            obs.push(make_hollow_obs(filepath, *line_num, "rescue _ -> :ok", context));
-        } else if tok == "catch"
-            && i + 5 < tokens.len()
-            && is_elixir_wildcard_ident(&tokens[i + 1].0)
-            && tokens[i + 2].0 == ","
-            && is_elixir_wildcard_ident(&tokens[i + 3].0)
-            && tokens[i + 4].0 == "->"
-            && tokens[i + 5].0 == ":ok"
-        {
-            obs.push(make_hollow_obs(filepath, *line_num, "catch _, _ -> :ok", context));
+    // HOLLOW-017: broad untyped rescue/catch returning %{} / [] / nil / false
+    for m in re_rescue_empty.find_iter(&stripped) {
+        let line_num = byte_offset_to_line(&stripped, m.start());
+        let ctx = orig_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+        obs.push(make_hollow_obs(filepath, line_num, "elixir_hollow_017", ctx));
+    }
+    for m in re_catch_empty.find_iter(&stripped) {
+        let line_num = byte_offset_to_line(&stripped, m.start());
+        let ctx = orig_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+        obs.push(make_hollow_obs(filepath, line_num, "elixir_hollow_017", ctx));
+    }
+
+    // HOLLOW-018: broad untyped rescue/catch returning HTTP 400/401 or :unauthorized/:bad_request
+    let has_http_mask = |slice: &str| -> bool {
+        static RE_HTTP_MASK: OnceLock<Regex> = OnceLock::new();
+        let re = RE_HTTP_MASK.get_or_init(|| {
+            Regex::new(r"(?:\b400\b|\b401\b|:unauthorized\b|:bad_request\b)")
+                .expect("static regex: http mask")
+        });
+        re.is_match(slice)
+    };
+    let clause_body_after_arrow = |start_byte: usize| -> &str {
+        let tail = &stripped[start_byte..];
+        let mut end = 0usize;
+        for (idx, line) in tail.split('\n').enumerate() {
+            if idx > 0 {
+                let t = line.trim();
+                if t == "end"
+                    || t.starts_with("rescue")
+                    || t.starts_with("catch")
+                    || t.starts_with("after")
+                    || t.starts_with("else")
+                    || t.starts_with("def ")
+                    || t.starts_with("defp ")
+                    || idx >= 5
+                {
+                    break;
+                }
+            }
+            end += line.len() + 1;
+        }
+        &tail[..end.min(tail.len())]
+    };
+    for m in re_rescue_untyped
+        .find_iter(&stripped)
+        .chain(re_catch_untyped.find_iter(&stripped))
+    {
+        let body = clause_body_after_arrow(m.end());
+        if has_http_mask(body) {
+            let line_num = byte_offset_to_line(&stripped, m.start());
+            let ctx = orig_lines.get(line_num.saturating_sub(1)).copied().unwrap_or("");
+            obs.push(make_hollow_obs(filepath, line_num, "elixir_hollow_018", ctx));
         }
     }
 
+    // HOLLOW-019: handle_info/handle_call matching :port_closed/:corrupt_* returning {:noreply, ...}
+    for (idx, sline) in stripped_lines.iter().enumerate() {
+        let t = sline.trim_start();
+        if (t.starts_with("def handle_info(") || t.starts_with("def handle_call("))
+            && (t.contains(":port_closed") || t.contains(":corrupt_"))
+        {
+            for (offset, bline) in stripped_lines[idx..].iter().take(15).enumerate() {
+                if offset > 0 {
+                    let bt = bline.trim_start();
+                    if bt.starts_with("def ") || bt.starts_with("defp ") || bt.starts_with("@impl") {
+                        break;
+                    }
+                }
+                if bline.contains("{:noreply,") {
+                    let line_num = idx + 1;
+                    let ctx = orig_lines.get(idx).copied().unwrap_or("");
+                    obs.push(make_hollow_obs(filepath, line_num, "elixir_hollow_019", ctx));
+                    break;
+                }
+            }
+        }
+    }
+
+    // HOLLOW-021: def init( with try/rescue/catch returning {:ok, empty}
+    for (idx, sline) in stripped_lines.iter().enumerate() {
+        let t = sline.trim_start();
+        if t.starts_with("def init(") || t.starts_with("defp init(") {
+            let mut has_try = false;
+            let mut saw_rescue_or_catch = false;
+            for (offset, bline) in stripped_lines[idx..].iter().take(40).enumerate() {
+                let bt = bline.trim_start();
+                if offset > 0
+                    && (bt.starts_with("def ") || bt.starts_with("defp ") || bt.starts_with("@impl"))
+                {
+                    break;
+                }
+                if bt.contains("try do") || bt == "try" {
+                    has_try = true;
+                }
+                if has_try
+                    && (bt.starts_with("rescue")
+                        || bt.starts_with("catch")
+                        || bt.contains(" rescue ")
+                        || bt.contains(" catch "))
+                {
+                    saw_rescue_or_catch = true;
+                }
+                if saw_rescue_or_catch && re_ok_empty.is_match(bline) {
+                    let line_num = idx + 1;
+                    let ctx = orig_lines.get(idx).copied().unwrap_or("");
+                    obs.push(make_hollow_obs(filepath, line_num, "elixir_hollow_021", ctx));
+                    break;
+                }
+            }
+        }
+    }
+
+    obs.sort_by_key(|o| o.line);
     obs
 }
 
@@ -351,6 +466,7 @@ pub fn scan_for_silent_try_swallow(filepath: &str, content: &str) -> Vec<Observa
             });
         }
     }
+    obs.sort_by_key(|o| o.line);
     obs
 }
 
@@ -733,6 +849,7 @@ pub fn scan_for_hollow(filepath: &str, content: &str) -> Vec<Observation> {
         }
     }
 
+    obs.sort_by_key(|o| o.line);
     obs
 }
 
@@ -879,6 +996,57 @@ pub fn evaluate(
                     });
                 }
             }
+            match o.construct.as_str() {
+                "elixir_hollow_017" => diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-HOLLOW-017".to_string(),
+                    category: "hollow_implementation".to_string(),
+                    file_path: o.file_path.clone(),
+                    line: o.line,
+                    column: o.column,
+                    message: "Broad untyped Elixir rescue/catch returns empty/falsey default (%{}, [], nil, false) — masks real failures.".to_string(),
+                    forbidden_implication: "BroadRescueDefault => FailureMaskedAsEmpty".to_string(),
+                    blocking: true,
+                    required_correction: "Rescue only specific expected exception types or return/propagate a typed {:error, reason}.".to_string(),
+                    required_next_proof: "Inject an unexpected exception and prove it is surfaced rather than converted to an empty/falsey value.".to_string(),
+                }),
+                "elixir_hollow_018" => diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-HOLLOW-018".to_string(),
+                    category: "hollow_implementation".to_string(),
+                    file_path: o.file_path.clone(),
+                    line: o.line,
+                    column: o.column,
+                    message: "Broad untyped Elixir rescue/catch maps internal exceptions to HTTP 400/401 or :unauthorized/:bad_request.".to_string(),
+                    forbidden_implication: "BroadRescueAuthOrClientError => ServerFaultMaskedAsClientError".to_string(),
+                    blocking: true,
+                    required_correction: "Match only narrow typed input/auth exceptions for 400/401; let unexpected faults surface as 500 or crash.".to_string(),
+                    required_next_proof: "Inject an internal exception and prove the response is not downgraded to 400/401.".to_string(),
+                }),
+                "elixir_hollow_019" => diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-HOLLOW-019".to_string(),
+                    category: "hollow_implementation".to_string(),
+                    file_path: o.file_path.clone(),
+                    line: o.line,
+                    column: o.column,
+                    message: "GenServer callback matches :port_closed or :corrupt_* and returns {:noreply, ...} — hides fatal state corruption.".to_string(),
+                    forbidden_implication: "PortClosedOrCorruptIgnored => ContinuedWithCorruptState".to_string(),
+                    blocking: true,
+                    required_correction: "Return {:stop, reason, state} or explicitly transition/refuse on :port_closed or :corrupt_*.".to_string(),
+                    required_next_proof: "Send :port_closed / :corrupt_* in a test and prove the server stops or surfaces a typed error.".to_string(),
+                }),
+                "elixir_hollow_021" => diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-HOLLOW-021".to_string(),
+                    category: "hollow_implementation".to_string(),
+                    file_path: o.file_path.clone(),
+                    line: o.line,
+                    column: o.column,
+                    message: "Elixir init/1 catches errors via try/rescue/catch and returns {:ok, empty} — starts process in hollow state.".to_string(),
+                    forbidden_implication: "InitRescueReturnsOkEmpty => ProcessStartedCorrupt".to_string(),
+                    blocking: true,
+                    required_correction: "Fail fast with {:stop, reason} or let supervision restart instead of returning {:ok, empty}.".to_string(),
+                    required_next_proof: "Cause init/1 dependency failure and prove init/1 returns {:stop, _}.".to_string(),
+                }),
+                _ => {}
+            }
         }
     }
 
@@ -999,6 +1167,61 @@ end
 ";
         assert!(scan_for_hollow_elixir("lib/clean.ex", src).is_empty());
         assert!(scan_for_hollow_elixir("lib/other.rs", "rescue _ -> :ok").is_empty());
+    }
+
+    #[test]
+    fn hollow_017_018_019_021_detect_and_avoid_typed_false_positives() {
+        let src = "\
+def a do
+  try do
+    work()
+  rescue
+    _ -> %{}
+  end
+  try do
+    work()
+  catch
+    _k, _r -> []
+  end
+  try do
+    work()
+  rescue
+    e -> send_json(conn, 401, %{error: :unauthorized})
+  end
+  # Narrow typed clauses must NOT trigger 017/018:
+  try do
+    Jason.decode!(x)
+  rescue
+    ArgumentError -> %{}
+    Jason.DecodeError -> send_json(conn, 400, %{error: :bad_request})
+  end
+end
+
+def handle_info(:port_closed, state) do
+  {:noreply, state}
+end
+
+def init(_opts) do
+  try do
+    boot()
+  rescue
+    _ -> {:ok, %{}}
+  end
+end
+";
+        let obs = scan_for_hollow_elixir("lib/masking.ex", src);
+        let diags = evaluate(&obs, &AntiLlmConfig::default());
+        let codes: Vec<(&str, bool)> = diags.iter().map(|d| (d.code.as_str(), d.blocking)).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("ANTI-LLM-HOLLOW-017", true),
+                ("ANTI-LLM-HOLLOW-017", true),
+                ("ANTI-LLM-HOLLOW-018", true),
+                ("ANTI-LLM-HOLLOW-019", true),
+                ("ANTI-LLM-HOLLOW-021", true),
+            ]
+        );
     }
 
     #[test]
