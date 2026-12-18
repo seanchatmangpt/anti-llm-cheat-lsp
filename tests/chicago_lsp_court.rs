@@ -221,7 +221,11 @@ fn cli_and_engine_reject_malformed_config_and_invalid_regex() {
     assert!(bad_re_obs.iter().any(|o| o.kind == "config_error" && o.construct == "broken_re"));
     assert!(has_blocking(&bad_re_diags, "ANTI-LLM-CONFIG-001"));
     let cli_re = run_cli(&["scan", "--dir", bad_re_dir]);
-    assert!(cli_re.status.success(), "scan reports CONFIG-001 diagnostic without panicking");
+    assert_eq!(
+        cli_re.status.code(),
+        Some(1),
+        "scan must fail loud (exit 1) when ANTI-LLM-CONFIG-001 is emitted"
+    );
     let cli_re_out = String::from_utf8_lossy(&cli_re.stdout);
     assert!(text_has(&cli_re_out, "ANTI-LLM-CONFIG-001"));
 }
@@ -241,15 +245,26 @@ fn fitness_report_corrupt_vs_valid_and_cli_preserves_ocel_dir() {
     assert!(!clean_obs.iter().any(|o| o.construct == "invalid_fitness_json"));
     assert!(!clean_diags.iter().any(|d| d.code.starts_with("ANTI-LLM-ADMIT-")));
 
-    // Mutant A: corrupt JSON emits invalid_fitness_json observation without silent 0.0/false.
+    // Mutant A: corrupt JSON emits invalid_fitness_json observation AND blocking ADMIT-006
+    // without silent 0.0/false fallback.
     let corrupt = tempfile::tempdir().expect("tempdir");
     write_repo_file(corrupt.path(), "ocel/reports/fitness_report.json", "{not valid json");
-    let (corrupt_obs, _) = scan_repo(corrupt.path(), &AntiLlmConfig::default());
+    let (corrupt_obs, corrupt_diags) = scan_repo(corrupt.path(), &AntiLlmConfig::default());
     let inv = corrupt_obs
         .iter()
         .find(|o| o.kind == "fitness_report" && o.construct == "invalid_fitness_json")
         .expect("corrupt fitness_report.json must emit invalid_fitness_json");
     assert!(!text_has(&inv.message, "0.0") && !text_has(&inv.message, "false"));
+    assert!(
+        has_blocking(&corrupt_diags, "ANTI-LLM-ADMIT-006"),
+        "corrupt fitness_report.json must emit blocking ANTI-LLM-ADMIT-006"
+    );
+    let admit_006 = corrupt_diags
+        .iter()
+        .find(|d| d.code == "ANTI-LLM-ADMIT-006")
+        .expect("ANTI-LLM-ADMIT-006 present");
+    assert_eq!(admit_006.category, "admission");
+    assert!(!text_has(&admit_006.message, "0.0") && !text_has(&admit_006.message, "false"));
 
     // Mutant B: bare fitness=1.0 without provenance inside ocel/ must NOT be dropped by CLI scan.
     let bare_fit = tempfile::tempdir().expect("tempdir");

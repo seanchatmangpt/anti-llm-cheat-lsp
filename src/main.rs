@@ -178,6 +178,7 @@ async fn main() -> clap_noun_verb::Result<()> {
         diags.sort_by(|a, b| a.file_path.cmp(&b.file_path).then(a.line.cmp(&b.line)));
 
         let has_blocking = diags.iter().any(|d| d.blocking);
+        let has_config_error = diags.iter().any(|d| d.code == "ANTI-LLM-CONFIG-001");
 
         let mut out = io::stdout().lock();
         if json_output {
@@ -208,6 +209,9 @@ async fn main() -> clap_noun_verb::Result<()> {
             }
         }
 
+        if has_config_error {
+            std::process::exit(1);
+        }
         if exit_code {
             std::process::exit(if has_blocking { 1 } else { 0 });
         }

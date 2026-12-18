@@ -185,6 +185,29 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
                     "provenance.measured_by resolves to a registered conformance runner.".to_string(),
             });
         }
+
+        // ADMIT-006: corrupt / unparseable fitness report JSON (fail closed)
+        if o.construct == "invalid_fitness_json" {
+            diags.push(AntiLlmDiagnostic {
+                code: "ANTI-LLM-ADMIT-006".to_string(),
+                category: "admission".to_string(),
+                file_path: o.file_path.clone(),
+                line: o.line,
+                column: o.column,
+                message: format!(
+                    "Fitness report JSON failed to parse (fail-closed, no silent fallback): {}",
+                    o.context
+                ),
+                forbidden_implication: "UnparseableFitnessReport => ValidOrZeroFitness".to_string(),
+                blocking: true,
+                required_correction:
+                    "Repair the malformed fitness report JSON and regenerate it from a measured conformance run."
+                        .to_string(),
+                required_next_proof:
+                    "Fitness report parses as valid JSON with fitness, admitted, and provenance.run_id/measured_by."
+                        .to_string(),
+            });
+        }
     }
 
     diags
