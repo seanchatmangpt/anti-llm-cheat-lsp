@@ -813,6 +813,20 @@ pub fn scan_directory_with_config(dirpath: &str, config: &AntiLlmConfig) -> Vec<
         })
         .build();
 
+    if let Some(ref err) = config.load_error {
+        obs.push(Observation {
+            file_path: dirpath.to_string(),
+            start_byte: 0,
+            end_byte: 0,
+            line: 1,
+            column: 1,
+            kind: "config_error".to_string(),
+            construct: "config_load_error".to_string(),
+            context: String::new(),
+            message: err.clone(),
+        });
+    }
+
     for entry_res in walker {
         let entry = match entry_res {
             Ok(e) => e,
@@ -938,8 +952,25 @@ pub fn evaluate_diagnostics_with_config(
     let has_non_victory_errors = diags.iter().any(|d| d.code != "ANTI-LLM-CLAIM-004");
     diags.extend(claims::evaluate(obs, &config.claim.domain_terms, has_non_victory_errors));
 
-    // Invalid user config regexes → blocking ANTI-LLM-CONFIG-001 (never fail open)
+    // Invalid user config files or regexes → blocking ANTI-LLM-CONFIG-001 (never fail open)
     for o in obs.iter().filter(|o| o.kind == "config_error") {
+        let (forbidden_implication, required_correction, required_next_proof) =
+            if o.construct == "config_load_error" {
+                (
+                    "InvalidConfigFile => SkippedChecks".to_string(),
+                    "Fix the malformed anti.toml / anti-llm.toml configuration file.".to_string(),
+                    "Re-run the scan and verify the configuration file parses cleanly.".to_string(),
+                )
+            } else {
+                (
+                    format!("InvalidConfigRegex({}) => SkippedCheck", o.construct),
+                    format!(
+                        "Fix the invalid regex '{}' in anti.toml forbidden_string_patterns.",
+                        o.context
+                    ),
+                    "Re-run the scan and verify all config regexes compile cleanly.".to_string(),
+                )
+            };
         diags.push(AntiLlmDiagnostic {
             code: "ANTI-LLM-CONFIG-001".to_string(),
             category: "config-pattern".to_string(),
@@ -947,14 +978,10 @@ pub fn evaluate_diagnostics_with_config(
             line: o.line,
             column: o.column,
             message: format!("[CONFIG] {}", o.message),
-            forbidden_implication: format!("InvalidConfigRegex({}) => SkippedCheck", o.construct),
+            forbidden_implication,
             blocking: true,
-            required_correction: format!(
-                "Fix the invalid regex '{}' in anti.toml forbidden_string_patterns.",
-                o.context
-            ),
-            required_next_proof: "Re-run the scan and verify all config regexes compile cleanly."
-                .to_string(),
+            required_correction,
+            required_next_proof,
         });
     }
     for fp in &config.forbidden_string_patterns {

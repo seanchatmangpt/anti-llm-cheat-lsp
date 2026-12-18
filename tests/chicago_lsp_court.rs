@@ -196,16 +196,38 @@ fn cli_and_engine_reject_malformed_config_and_invalid_regex() {
     let (_, hit_diags) = scan_repo(valid_tmp.path(), &valid_cfg);
     assert!(has_blocking(&hit_diags, "ANTI-LLM-CUSTOM-001"));
 
-    // Malformed TOML mutant → non-zero CLI exit + Err / load_error recorded.
+    // Malformed TOML mutant → non-zero CLI exit + Err / load_error recorded
+    // + programmatic scan_directory emits blocking ANTI-LLM-CONFIG-001
+    // + `server scan` fails closed (exit 1).
     let bad_toml_tmp = tempfile::tempdir().expect("tempdir");
     write_repo_file(bad_toml_tmp.path(), "anti.toml", "[standing\nindex_path = \"broken\"\n");
     write_repo_file(bad_toml_tmp.path(), "src/lib.rs", "pub fn ok() {}\n");
     let bad_toml_dir = bad_toml_tmp.path().to_str().expect("tempdir utf-8");
     assert!(AntiLlmConfig::try_load_from_dir(bad_toml_dir).is_err());
-    assert!(AntiLlmConfig::load_from_dir(bad_toml_dir).load_error.is_some());
+    let bad_toml_cfg = AntiLlmConfig::load_from_dir(bad_toml_dir);
+    assert!(bad_toml_cfg.load_error.is_some());
+    let bad_toml_obs = anti_llm_cheat_lsp::engine::scan_directory(bad_toml_dir);
+    assert!(
+        bad_toml_obs
+            .iter()
+            .any(|o| o.kind == "config_error" && o.construct == "config_load_error"),
+        "scan_directory must emit config_load_error on malformed anti.toml"
+    );
+    let bad_toml_diags = evaluate_diagnostics_with_config(&bad_toml_obs, &bad_toml_cfg);
+    assert!(
+        has_blocking(&bad_toml_diags, "ANTI-LLM-CONFIG-001"),
+        "malformed anti.toml must emit blocking ANTI-LLM-CONFIG-001"
+    );
     let cli_bad = run_cli(&["scan", "--dir", bad_toml_dir]);
     assert!(!cli_bad.status.success(), "malformed anti.toml must fail CLI scan");
     assert!(!cli_bad.stderr.is_empty(), "malformed anti.toml must print error to stderr");
+    let srv_bad = run_cli(&["server", "scan", "--dir", bad_toml_dir]);
+    assert_eq!(
+        srv_bad.status.code(),
+        Some(1),
+        "server scan must fail closed (exit 1) on malformed anti.toml"
+    );
+    assert!(!srv_bad.stderr.is_empty(), "server scan must print config error to stderr");
 
     // Invalid user regex mutant → blocking ANTI-LLM-CONFIG-001 (never fail open).
     let bad_re_tmp = tempfile::tempdir().expect("tempdir");
@@ -228,6 +250,14 @@ fn cli_and_engine_reject_malformed_config_and_invalid_regex() {
     );
     let cli_re_out = String::from_utf8_lossy(&cli_re.stdout);
     assert!(text_has(&cli_re_out, "ANTI-LLM-CONFIG-001"));
+    let srv_re = run_cli(&["server", "scan", "--dir", bad_re_dir]);
+    assert_eq!(
+        srv_re.status.code(),
+        Some(1),
+        "server scan must fail loud (exit 1) when ANTI-LLM-CONFIG-001 is emitted"
+    );
+    let srv_re_out = String::from_utf8_lossy(&srv_re.stdout);
+    assert!(text_has(&srv_re_out, "ANTI-LLM-CONFIG-001"));
 }
 
 // ── 4. Corrupt fitness_report.json & ocel/ preservation during CLI scan ──────
@@ -787,4 +817,256 @@ fn refgraph_transitive_positive_vs_independent_negative() {
     assert!(
         !neg_obs.iter().any(|o| o.kind == "failset_member" && o.construct == "independent_caller")
     );
+}
+
+// ── 14. STANDING-001..005 paired clean standing.json vs real claim mutants ───
+
+#[test]
+fn standing_001_through_005_clean_control_vs_mutants() {
+    let standing_cfg = |dir: &Path| AntiLlmConfig {
+        standing: Some(StandingConfig {
+            index_path: dir.join("standing.json").to_string_lossy().into_owned(),
+            max_index_age_secs: 86_400,
+        }),
+        ..AntiLlmConfig::default()
+    };
+
+    // Clean control: every claim is scoped and backed by standing.json.
+    let clean = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        clean.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["PRODUCTION_READY", "RECEIPT_VERIFIED", "BENCHMARKED"],
+                "scope": "local deterministic validation",
+                "evidence": [{"kind": "receipt", "digest": "abc123"}],
+                "external_operator_side_effects": ["operator-publish-2026-12-18"]
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(
+        clean.path(),
+        "docs/prod.md",
+        "`kernel-crate` is production-ready for local deterministic validation.\n",
+    );
+    write_repo_file(clean.path(), "docs/pub.md", "`kernel-crate` is published.\n");
+    write_repo_file(clean.path(), "docs/alive.md", "`kernel-crate` is ALIVE.\n");
+    write_repo_file(clean.path(), "docs/bench.md", "`kernel-crate` is benchmarked.\n");
+    let (_, clean_diags) = scan_repo(clean.path(), &standing_cfg(clean.path()));
+    assert!(
+        !clean_diags.iter().any(|d| d.code.starts_with("ANTI-LLM-STANDING-")),
+        "backed standing claims must not trigger STANDING rules, got: {:?}",
+        clean_diags.iter().map(|d| (&d.code, &d.file_path, &d.message)).collect::<Vec<_>>()
+    );
+
+    // Mutant 001: unscoped readiness claim.
+    let m001 = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        m001.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["PRODUCTION_READY"],
+                "scope": "local-only"
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(m001.path(), "docs/unscoped.md", "`kernel-crate` is production-ready.\n");
+    let (_, d001) = scan_repo(m001.path(), &standing_cfg(m001.path()));
+    assert!(has_blocking(&d001, "ANTI-LLM-STANDING-001"), "unscoped claim must fire STANDING-001");
+    assert!(!has_code(&d001, "ANTI-LLM-STANDING-002"));
+
+    // Mutant 002: scoped claim outruns index (artifact is only DISCOVERED).
+    let m002 = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        m002.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["DISCOVERED"]
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(
+        m002.path(),
+        "docs/outruns.md",
+        "`kernel-crate` is production-ready for local deterministic validation.\n",
+    );
+    let (_, d002) = scan_repo(m002.path(), &standing_cfg(m002.path()));
+    assert!(has_blocking(&d002, "ANTI-LLM-STANDING-002"), "overclaim must fire STANDING-002");
+    assert!(!has_code(&d002, "ANTI-LLM-STANDING-001"));
+
+    // Mutant 003: dry-run PUBLISH_READY claimed as completed publish.
+    let m003 = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        m003.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["PUBLISH_READY"],
+                "scope": "dry-run-only",
+                "external_operator_side_effects": []
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(m003.path(), "docs/dry_run.md", "`kernel-crate` is published.\n");
+    let (_, d003) = scan_repo(m003.path(), &standing_cfg(m003.path()));
+    assert!(has_blocking(&d003, "ANTI-LLM-STANDING-003"), "dry-run as publish must fire STANDING-003");
+
+    // Mutant 004: ALIVE claimed without RECEIPT_VERIFIED or OCEL_PROVEN.
+    let m004 = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        m004.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["TESTED"]
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(m004.path(), "docs/alive.md", "`kernel-crate` is ALIVE.\n");
+    let (_, d004) = scan_repo(m004.path(), &standing_cfg(m004.path()));
+    assert!(has_blocking(&d004, "ANTI-LLM-STANDING-004"), "ALIVE without receipt must fire STANDING-004");
+
+    // Mutant 005: benchmarked claimed without BENCHMARKED status or evidence entry.
+    let m005 = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        m005.path(),
+        "standing.json",
+        &serde_json::json!({
+            "release_id": "v26.12.18",
+            "generated_at_utc": "2099-01-01T00:00:00Z",
+            "generator": "chicago-court",
+            "standing_version": "1",
+            "artifacts": [{
+                "id": "kernel-crate",
+                "kind": "rust_crate",
+                "path": "crates/kernel",
+                "standing": ["TESTED"],
+                "evidence": []
+            }]
+        })
+        .to_string(),
+    );
+    write_repo_file(m005.path(), "docs/bench.md", "`kernel-crate` is benchmarked.\n");
+    let (_, d005) = scan_repo(m005.path(), &standing_cfg(m005.path()));
+    assert!(has_blocking(&d005, "ANTI-LLM-STANDING-005"), "bench without evidence must fire STANDING-005");
+}
+
+// ── 15. SURFACE-001 / CLAIM-004 / PLACEHOLDER-001 & 002 paired witnesses ─────
+
+#[test]
+fn surface_001_claim_004_placeholder_001_002_clean_controls_vs_mutants() {
+    let cfg = AntiLlmConfig::default();
+
+    let clean = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        clean.path(),
+        "Cargo.lock",
+        "[[package]]\nname = \"lsp-max\"\nversion = \"0.20.0\"\n",
+    );
+    write_repo_file(
+        clean.path(),
+        "docs/status.md",
+        "Standing is UNKNOWN pending receipt replay.\n",
+    );
+    write_repo_file(
+        clean.path(),
+        "src/fitness.rs",
+        "pub fn ratio(passed: usize, total: usize) -> f64 {\n    passed as f64 / total.max(1) as f64\n}\n",
+    );
+    write_repo_file(
+        clean.path(),
+        "tests/real_check.rs",
+        "#[test]\nfn computes_ratio() {\n    assert_eq!(2 + 3, 5);\n}\n",
+    );
+    let (_, clean_diags) = scan_repo(clean.path(), &cfg);
+    for code in [
+        "ANTI-LLM-SURFACE-001",
+        "ANTI-LLM-CLAIM-004",
+        "ANTI-LLM-PLACEHOLDER-001",
+        "ANTI-LLM-PLACEHOLDER-002",
+    ] {
+        assert!(
+            !has_code(&clean_diags, code),
+            "clean control must not trigger {code}, got: {:?}",
+            clean_diags.iter().map(|d| (&d.code, &d.file_path)).collect::<Vec<_>>()
+        );
+    }
+
+    let mutant = tempfile::tempdir().expect("tempdir");
+    write_repo_file(
+        mutant.path(),
+        "Cargo.lock",
+        concat!("[[package]]\nname = \"", "tower", "-lsp\"\nversion = \"0.20.0\"\n"),
+    );
+    write_repo_file(
+        mutant.path(),
+        "docs/report.md",
+        concat!("Status: ", "vic", "tory confirmed — all gaps resolved.\n"),
+    );
+    write_repo_file(
+        mutant.path(),
+        "src/fake_fit.rs",
+        concat!("pub fn score() -> f64 {\n    let ", "fit", "ness = 1.0;\n    fitness\n}\n"),
+    );
+    write_repo_file(
+        mutant.path(),
+        "tests/vacuous.rs",
+        concat!("#[test]\nfn fake() {\n    ", "ass", "ert!(true);\n}\n"),
+    );
+    let (_, mut_diags) = scan_repo(mutant.path(), &cfg);
+    for code in [
+        "ANTI-LLM-SURFACE-001",
+        "ANTI-LLM-CLAIM-004",
+        "ANTI-LLM-PLACEHOLDER-001",
+        "ANTI-LLM-PLACEHOLDER-002",
+    ] {
+        assert!(
+            has_blocking(&mut_diags, code),
+            "mutant must trigger blocking {code}, got: {:?}",
+            mut_diags.iter().map(|d| (&d.code, &d.file_path)).collect::<Vec<_>>()
+        );
+    }
 }
