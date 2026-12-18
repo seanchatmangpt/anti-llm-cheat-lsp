@@ -1,79 +1,139 @@
-# Anti-LLM Admissibility Canary LSP Server
+# anti-llm-cheat-lsp
 
-`anti-llm-cheat-lsp` is a specialized LSP server proving ground and admissibility verification canary built on `lsp-max` (LSP 3.18). It detects common LLM-generated code patterns, unverified claims, and incorrect routing abstractions, demonstrating the enforcement of inverted LSP laws within a development environment.
+`anti-llm-cheat-lsp` is a Rust LSP server and directory scanner that detects LLM-generated
+"cheating" patterns in a codebase: victory-claim language, hedge comments, dead alternative
+functions, fake receipts, plain `tower-lsp` usage, CalVer violations and process-mining law
+breaks. `Cargo.toml` describes it as a "Process-mining LSP server that detects LLM cheating
+patterns via OCEL 2.0, Declare constraints, and alignment-backed conformance checking"
+(crate `anti-llm-cheat-lsp`, version `26.6.30`, CalVer `YY.M.patch`). It is built on the
+`lsp-max` LSP 3.18 framework (path dependency `../lsp-max`) and implements a `RulePackServer`
+through the engine-bridge pattern (`CLAUDE.md`). Detections are converted to OCEL 2.0 events
+(`src/ocel.rs`) and exposed as LSP diagnostics and virtual documents.
 
-## How the Canary Works
+The crate is not standalone: `Cargo.toml` declares path dependencies on sibling checkouts
+(`../star-toml`, `../lsp-max`, `../lsp-max/crates/lsp-max-adapters/lsp-max-ast`,
+`../lsp-max/crates/playground`) and `[patch.crates-io]` entries for `../wasm4pm/wasm4pm`,
+`../wasm4pm-compat` and `../lsp-types-max`. Build it inside that sibling workspace layout.
 
-The canary monitors files and uses a multi-layered detector stack to produce diagnostics and enforce safety checkpoints.
+## How the canary works
 
-### The Detector Stack
+The engine (`src/engine.rs`, an AhoCorasick multi-pattern scanner) produces observations that
+`src/rules/*` turn into `AntiLlmDiagnostic` values (`src/diagnostics.rs`). The detection layers
+listed in `CLAUDE.md` are:
 
-1. **Raw Text Scanner:** Detects forbidden victory-claim terms from the centralized vocabulary in `config.rs` (e.g., "Victory confirmed", "fully admitted"), template SemVer defaults ("1.0.0"), and log-based routing indicators ("Routing to PackPlan"). Vec/String `.contains()` misuse is detected and diagnosed separately from pattern-match paths.
-2. **Tree-Sitter AST Scanner:** Traverses Rust source code to detect plain `tower-lsp` imports, namespace usage (`tower_lsp::`), unsafe code smells (`unwrap()`, `panic!()`), direct file mutation attempts on read-only paths (`std::fs::write`, `File::create`), and string-shaped matching for law checks.
-3. **Cargo Manifest Parser:** Verifies `Cargo.toml` and `Cargo.lock` to ensure plain `tower-lsp` is not used and that CalVer version laws are enforced.
-4. **Markdown Claims Parser:** Checks markdown documentation for overclaim victory words or unverified route claims.
-5. **JSON-RPC Transcript Parser:** Validates initialize capability transcripts to verify that client capabilities explicitly request LSP 3.18 features rather than relying on plain LSP fallback.
-6. **Receipt JSON Validator:** Inspects BLAKE3 cryptographically signed receipts to verify that mutations are accompanied by real admission proof.
+1. **Raw text scanner** - forbidden victory-claim terms from `VICTORY_TERMS` in
+   `src/rules/claims.rs`, template SemVer defaults such as `1.0.0` and log-based routing
+   indicators in `RAW_SMELL_PATTERNS` (`src/engine.rs`); `src/config.rs` holds only
+   per-repository overrides.
+2. **Tree-sitter AST scanner** (`src/parsers/rust_tree_sitter.rs`, `src/parsers/typescript_ast.rs`) -
+   plain `tower-lsp` imports, `unwrap()`/`panic!()`, direct file mutation on read-only paths.
+3. **Cargo manifest parser** (`src/parsers/cargo_toml.rs`, `src/parsers/cargo_lock.rs`) -
+   plain `tower-lsp` usage and CalVer version laws.
+4. **Markdown claims parser** (`src/parsers/markdown_claims.rs`) - overclaim words and
+   unverified route claims in documentation.
+5. **JSON-RPC transcript parser** (`src/parsers/json_rpc.rs`) - initialize capability transcripts.
+6. **Receipt JSON validator** (`src/parsers/receipt_json.rs`) - BLAKE3-digested admission receipts.
 
-### Rule Index
+Rule modules live under `src/rules/` (27 modules plus `mod.rs`, listed in
+`src/rules/mod.rs`). Two of the named rules:
 
-| Rule ID | What it detects |
-|---------|-----------------|
-| ANTI-LLM-DEAD-ALT-001 | Dead alternative functions (`_v2`/`_alt`/`_correct`/`_fixed`/`_working`) defined but never called |
-| ANTI-LLM-HEDGE-001 | Hedge comments admitting incomplete implementation ("In a real implementation…", "For now…") |
+| Rule ID | What it detects | Source |
+|---------|-----------------|--------|
+| ANTI-LLM-DEAD-ALT-001 | Dead alternative functions (`_v2`/`_alt`/`_correct`/`_fixed`/`_working`) defined but never called | `src/rules/dead_alt.rs` |
+| ANTI-LLM-HEDGE-001 | Hedge comments admitting incomplete implementation ("In a real implementation...", "For now...") | `src/rules/hedge.rs` |
 
-### Centralized Victory Vocabulary
+Per-repository configuration is loaded from `anti.toml` (falling back to `anti-llm.toml`) in the
+scanned directory (`src/config.rs`, `AntiLlmConfig::load_from_dir`). The scanner works with no
+config file; this repository's own `anti.toml` adds `ANTI-LLM-DOMAIN-001`/`-002` string patterns.
 
-All forbidden victory-claim terms are defined in `src/config.rs` as the single source of truth. The engine (`engine.rs`) and all rule modules reference this list — no rule hand-rolls its own term list. This prevents drift where one rule detects "done" but another silently misses "fully admitted".
+## LSP 3.18 surface and virtual documents
 
-## LSP 3.18 Detection Surface and Virtual Documents
+`docs/COVERAGE_LSP318_LSIF06.md` records that 93 of the 95 LSP 3.18 methods are `Wired` or
+`Refuses` (the other two, `exit` (transport-layer shutdown) and `$/cancelRequest` (no trait entry
+point), remain `Absent`), computed from on-disk `transcripts/` and `receipts/`. The LSIF 0.6 graph
+(38 elements) is modeled with status `OPEN` - no transcripts or receipts are produced for it.
 
-The canary wires **93 of 95 LSP 3.18 methods** as detection surfaces
-(`Wired` handler state). The remaining 2 — `exit` and `$/cancelRequest` —
-are handled at the transport layer with no `LanguageServer` trait entry
-point. `workspace/applyEdit` is `Refuses` by the read-only law.
+Virtual documents are served from the `text_document_content` match arms in `src/server.rs`
+(never from disk). Nine `anti-llm://` URIs are served; code actions open four of them
+(`failset`, `lsp318-matrix`, `lsp318-full-matrix`, `lsif06-matrix`) and the remaining five are
+reachable by URI:
 
-Coverage is **computed from evidence** (on-disk handlers, transcripts,
-receipts), never declared. Status values follow the bounded taxonomy:
-`SUPPORTED_WITH_TRANSCRIPT`, `PARTIAL`, `UNKNOWN`, `OPEN`, `REFUSED`,
-`BLOCKED`. See
-[`docs/COVERAGE_LSP318_LSIF06.md`](docs/COVERAGE_LSP318_LSIF06.md) for
-the full matrix and evidence basis.
+* `anti-llm://failset` - live list of active blocking diagnostics.
+* `anti-llm://lsp318-matrix` - LSP 3.18 15-row delta changelog matrix (historical).
+* `anti-llm://lsp318-full-matrix` - full 95-method combinatorial surface (authoritative).
+* `anti-llm://lsif06-matrix` - full 38-element LSIF 0.6 surface.
+* `anti-llm://receipt-ledger` - rendered list of BLAKE3 receipts.
+* `anti-llm://forbidden-implications` - map of LLM overclaim prevention logic.
+* `anti-llm://checkpoint-status` - checkpoint verification status.
+* `anti-llm://ocel-log` - OCEL 2.0 export rendered from a live rescan of the workspace.
+* `anti-llm://process-model` - Directly-Follows Graph plus Declare conformance from live detections.
 
-The LSIF 0.6 element graph (38 elements: 20 vertices + 18 edges) is fully
-modeled in `crates/lsp-max-lsif`; example-coverage status is `OPEN`
-(modeled substrate, no transcripts or receipts produced by this canary).
-
-Virtual documents expose live state:
-
-* `anti-llm://failset` — live list of active blocking diagnostics.
-* `anti-llm://lsp318-matrix` — LSP 3.18 15-row delta changelog matrix (historical).
-* `anti-llm://lsp318-full-matrix` — full 95-method combinatorial surface (authoritative).
-* `anti-llm://lsif06-matrix` — full 38-element LSIF 0.6 surface.
-* `anti-llm://receipt-ledger` — rendered list of BLAKE3 receipts.
-* `anti-llm://forbidden-implications` — map of LLM overclaim prevention logic.
-* `anti-llm://checkpoint-status` — checkpoint verification status.
+Any `ggen://<symbol>` URI renders a ggen artifact for the ontology symbol in the path
+(`src/virtual_docs/ggen_render.rs`). The renderers are in `src/virtual_docs/`.
 
 ## Usage
 
-### Run Directory Scan
-To run a raw text scan over a directory:
+The CLI is generated by `clap-noun-verb`; the verbs are `serve` and `scan` in
+`src/nouns/server.rs`. `serve` requires `--stdio` and exits with an error otherwise.
+
+| Step | Command |
+|------|---------|
+| Build | `cargo build` (debug) or `cargo build --release` (LTO, one codegen unit) |
+| Start the stdio LSP server | `cargo run -p anti-llm-cheat-lsp -- serve --stdio` |
+| Scan a directory | `cargo run -p anti-llm-cheat-lsp -- scan --dir /path/to/project` |
+| Regenerate receipts | `cargo run -p anti-llm-cheat-lsp --bin gen_receipts` |
+
+The scan first writes OCEL outputs under the target directory (`ocel::write_ocel_outputs`), then
+prints the observation count, the diagnostic count and one line per diagnostic as `file:line: message`.
+`src/bin/gen_receipts.rs` reads every transcript under `transcripts/` and writes a BLAKE3-digested
+receipt under `receipts/` for each; it writes into the repository, so run it only when those
+artifacts are meant to be refreshed.
+
+## Toolchain
+
+* `rust-toolchain.toml` pins `nightly-2026-04-15` with `rustfmt`, `clippy` and `llvm-tools-preview`.
+* `Cargo.toml` sets `rust-version = "1.82.0"`, `edition = "2021"` and `unsafe_code = "forbid"`.
+* `tests/ci_toolchain_guard.rs` refuses drift between the toolchain pinned in `.github/workflows/ci.yml`
+  and `rust-toolchain.toml`.
+
+## Running tests
+
+Integration tests live in `tests/`; fixtures in `fixtures/`, where every file under
+`fixtures/negative_controls/` must trigger at least one diagnostic (per `CLAUDE.md`). `tests/dogfood.rs`
+holds 63 `#[test]` functions (`git show <tip>:tests/dogfood.rs | grep -c '^#\[test\]'`). The other
+files are `tests/dogfood_v26_6_27.rs`, `tests/innovations_test.rs` and `tests/ci_toolchain_guard.rs`.
+
+| Step | Command |
+|------|---------|
+| Dogfood suite | `cargo test -p anti-llm-cheat-lsp --test dogfood` |
+| Whole crate | `cargo test -p anti-llm-cheat-lsp` |
+| Everything CI runs | `cargo test --workspace --all-features` |
+| Benchmarks | `cargo bench` (criterion, `benches/perf_refactors.rs`) |
+
+`.github/workflows/ci.yml` runs on pushes to `main` and on pull requests with `RUSTFLAGS=-D warnings`:
+fmt check, clippy on all targets and features, the workspace test command above, `cargo doc --no-deps`,
+a pinned-toolchain `cargo check` (msrv job), `cargo-deny`, `typos`, `cargo llvm-cov` coverage and a
+`rustsec/audit-check` job. `.github/workflows/release.yml` builds release binaries on tag push.
+
+## Repository status
+
+| Field | Value |
+|-------|-------|
+| As-of commit | `c828e4f6d8` - `git -C /Users/sac/anti-llm-cheat-lsp rev-parse --verify 'c828e4f6d8230e3219112ccd4242414f17577801^{commit}'` |
+| Branch | `main` at the remote tip (remote `https://github.com/seanchatmangpt/anti-llm-cheat-lsp.git`) |
+| Primary language | Rust: 13,846 `.rs` lines versus 735 `.md`, 274 `.yml` and 271 `.toml` lines (command A below; JSON and JSONL are receipts and transcripts, not source) |
+| Active source lines | 13,846 lines in 101 `.rs` files (command A below) |
+| Files at tip | 354 (`git -C /Users/sac/anti-llm-cheat-lsp ls-tree -r --name-only c828e4f6d8230e3219112ccd4242414f17577801 \| wc -l`) |
+| Last commit date | 2026-09-26T06:07:28-07:00 (`git -C /Users/sac/anti-llm-cheat-lsp log -1 --format=%cI c828e4f6d8230e3219112ccd4242414f17577801`) |
+| History size | 18 commits (`git -C /Users/sac/anti-llm-cheat-lsp rev-list --count c828e4f6d8230e3219112ccd4242414f17577801`) |
+| Status | dormant |
+| Status evidence | The last commit (2026-09-26, a dependabot merge bumping `actions/download-artifact`) is 73 days before 2026-12-08: past 30 days, inside 365 |
+
+Command A reads line counts from the tip, not from the working tree; swap the `grep` pattern for
+`\.md$`, `\.yml$`, `\.toml$`, `\.json$` or `\.jsonl$` to re-derive the other counts (`.json` 6,616
+lines, `.jsonl` 370 lines):
+
 ```bash
-cargo run --package anti-llm-cheat-lsp -- scan --dir /path/to/project
-```
-
-### Start the LSP Server
-Start the stdio-based LSP server:
-```bash
-cargo run --package anti-llm-cheat-lsp -- serve --stdio
-```
-
-## Running Tests
-
-Run the dogfood suite (61 tests) to verify detection surfaces, handler coverage,
-and virtual-document rendering:
-
-```bash
-cargo test --package anti-llm-cheat-lsp
-cargo test -p anti-llm-cheat-lsp --test dogfood
+git -C /Users/sac/anti-llm-cheat-lsp ls-tree -r --name-only c828e4f6d8230e3219112ccd4242414f17577801 \
+  | grep '\.rs$' | while read f; do git -C /Users/sac/anti-llm-cheat-lsp show "c828e4f6d8230e3219112ccd4242414f17577801:$f"; done | wc -l
 ```
