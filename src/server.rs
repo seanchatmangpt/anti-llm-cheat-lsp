@@ -28,6 +28,7 @@ mod recommend;
 use crate::{
     ast_adapter::RustAstAdapter,
     capabilities,
+    config::AntiLlmConfig,
     diagnostics::AntiLlmDiagnostic,
     engine,
     virtual_docs::{
@@ -75,15 +76,47 @@ impl AntiLlmServer {
         guard.clone().unwrap_or_else(|| ".".to_string())
     }
 
+    /// Load the repo `AntiLlmConfig` from `root_dir`, scan, and evaluate with
+    /// that config. Config read/parse errors produce a blocking
+    /// `ANTI-LLM-CONFIG-001` diagnostic instead of silently falling back to
+    /// defaults.
+    fn scan_and_evaluate(&self, root_dir: &str) -> Vec<AntiLlmDiagnostic> {
+        let config = match AntiLlmConfig::try_load_from_dir(root_dir) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                return vec![AntiLlmDiagnostic {
+                    code: "ANTI-LLM-CONFIG-001".to_string(),
+                    category: "Config".to_string(),
+                    file_path: format!("{root_dir}/anti.toml"),
+                    line: 1,
+                    column: 1,
+                    message: err,
+                    forbidden_implication: "Malformed config => default empty rules".to_string(),
+                    blocking: true,
+                    required_correction: "Fix the syntax or readability of anti.toml / anti-llm.toml"
+                        .to_string(),
+                    required_next_proof: "Re-run scan with a valid config file".to_string(),
+                }];
+            }
+        };
+        let obs = engine::scan_directory_with_config(root_dir, &config);
+        engine::evaluate_diagnostics_with_config(&obs, &config)
+    }
+
     /// Scan the workspace and return the detections that belong to `uri`. This
     /// is the single source of cheat intelligence shared by every language
     /// feature so hover, lenses, symbols, actions and pull diagnostics all
     /// report the same detections.
     fn file_diagnostics(&self, uri: &Uri) -> Vec<AntiLlmDiagnostic> {
-        let obs = engine::scan_directory(&self.root_dir());
-        let diags = engine::evaluate_diagnostics(&obs);
+        let diags = self.scan_and_evaluate(&self.root_dir());
         let norm_uri = uri.to_string().replace("\\", "/");
-        diags.into_iter().filter(|d| norm_uri.ends_with(&d.file_path.replace("\\", "/"))).collect()
+        diags
+            .into_iter()
+            .filter(|d| {
+                d.code == "ANTI-LLM-CONFIG-001"
+                    || norm_uri.ends_with(&d.file_path.replace("\\", "/"))
+            })
+            .collect()
     }
 
     async fn run_scan_and_publish(&self, uri: &Uri) {
@@ -292,7 +325,18 @@ impl LanguageServer for AntiLlmServer {
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let uri = params.text_document.uri.clone();
-        <Self as RulePackServer>::handle_did_change(self, params).await;
+        // Update in-memory buffers only; avoid a full-repo sync directory rescan
+        // on every keystroke. Full scan/publish runs on did_open/did_save/did_close.
+        if let Some(change) = params.content_changes.last() {
+            if change.range.is_none() {
+                self.workspace_index.upsert(
+                    uri.as_str().to_string(),
+                    change.text.clone(),
+                    params.text_document.version,
+                );
+            }
+        }
+        self.ast_adapter.inner().handle_did_change(params, self.grammar());
         self.fire_refreshes(&uri).await;
     }
 
@@ -341,12 +385,8 @@ impl LanguageServer for AntiLlmServer {
         let uri = params.text_document.uri.as_str();
         let content = match uri {
             "anti-llm://failset" => {
-                let root_dir = {
-                    let guard = self.workspace_root.lock().unwrap();
-                    guard.clone().unwrap_or_else(|| ".".to_string())
-                };
-                let obs = engine::scan_directory(&root_dir);
-                let diags = engine::evaluate_diagnostics(&obs);
+                let root_dir = self.root_dir();
+                let diags = self.scan_and_evaluate(&root_dir);
                 failset::generate_failset_markdown(&diags)
             }
             "anti-llm://lsp318-matrix" => lsp318_matrix::generate_matrix_markdown(),
@@ -370,23 +410,15 @@ impl LanguageServer for AntiLlmServer {
             }
             "anti-llm://checkpoint-status" => checkpoint_status::generate_checkpoint_markdown(),
             "anti-llm://ocel-log" => {
-                let root_dir = {
-                    let guard = self.workspace_root.lock().unwrap();
-                    guard.clone().unwrap_or_else(|| ".".to_string())
-                };
-                let obs = engine::scan_directory(&root_dir);
-                let diags = engine::evaluate_diagnostics(&obs);
+                let root_dir = self.root_dir();
+                let diags = self.scan_and_evaluate(&root_dir);
                 ocel_export::render(&diags)
             }
             // Van der Aalst process model: Directly-Follows Graph + Declare conformance
             // derived from live anti-llm detection observations.
             "anti-llm://process-model" => {
-                let root_dir = {
-                    let guard = self.workspace_root.lock().unwrap();
-                    guard.clone().unwrap_or_else(|| ".".to_string())
-                };
-                let obs = engine::scan_directory(&root_dir);
-                let diags = engine::evaluate_diagnostics(&obs);
+                let root_dir = self.root_dir();
+                let diags = self.scan_and_evaluate(&root_dir);
                 process_model::render(&diags)
             }
             "srve://lifecycle-matrix" => srve_lifecycle::generate_lifecycle_matrix_markdown(),
@@ -627,8 +659,7 @@ impl LanguageServer for AntiLlmServer {
         _params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
         let root = self.root_dir();
-        let obs = engine::scan_directory(&root);
-        let diags = engine::evaluate_diagnostics(&obs);
+        let diags = self.scan_and_evaluate(&root);
         #[allow(deprecated)]
         let syms: Vec<SymbolInformation> = diags
             .iter()
@@ -949,8 +980,7 @@ impl LanguageServer for AntiLlmServer {
         _params: WorkspaceDiagnosticParams,
     ) -> Result<WorkspaceDiagnosticReportResult> {
         let root = self.root_dir();
-        let obs = engine::scan_directory(&root);
-        let all_diags = engine::evaluate_diagnostics(&obs);
+        let all_diags = self.scan_and_evaluate(&root);
         use std::collections::HashMap;
         let mut by_file: HashMap<String, Vec<Diagnostic>> = HashMap::new();
         for d in &all_diags {
@@ -1254,13 +1284,15 @@ impl RulePackServer for AntiLlmServer {
     /// results into the `(MaxDiagnostic, Diagnostic)` pairs the trait expects.
     fn scan_uri_classified(&self, uri: &DocumentUri, _content: &str) -> ClassifiedFindings {
         let root_dir = self.root_dir();
-        let obs = engine::scan_directory(&root_dir);
-        let raw = engine::evaluate_diagnostics(&obs);
+        let raw = self.scan_and_evaluate(&root_dir);
         let norm_uri = uri.to_string().replace('\\', "/");
 
         let findings: Vec<Finding> = raw
             .into_iter()
-            .filter(|d| norm_uri.ends_with(&d.file_path.replace('\\', "/")))
+            .filter(|d| {
+                d.code == "ANTI-LLM-CONFIG-001"
+                    || norm_uri.ends_with(&d.file_path.replace('\\', "/"))
+            })
             .map(|d| {
                 let lsp_diag = d.to_lsp();
                 let law_axis = LawAxis::Custom(d.category.clone());

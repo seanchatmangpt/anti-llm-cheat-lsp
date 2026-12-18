@@ -53,13 +53,11 @@ pub fn scan_for_read_bounded_truncation(filepath: &str, content: &str) -> Vec<Ob
     if !filepath.ends_with(".rs") {
         return Vec::new();
     }
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| Regex::new(r"\bfn\s+read_bounded\w*\s*\(").ok())
-        .as_ref()
-    else {
-        return Vec::new();
-    };
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\bfn\s+read_bounded\w*\s*\(")
+            .expect("invalid static regex: read_bounded")
+    });
     let mut obs = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
@@ -131,15 +129,38 @@ pub fn scan_for_receipt_integrity(filepath: &str, content: &str) -> Vec<Observat
 
     // 1. TOML receipt claiming ALIVE / ALIVE_PHASE0 alongside non-zero *_exit (RECEIPT-006)
     if lower_path.ends_with(".toml") {
-        let alive_line = lines.iter().enumerate().find_map(|(i, l)| {
-            if l.trim_start().starts_with('#') {
-                None
-            } else if toml_alive_claim_re().is_match(l) {
-                Some((i + 1, l.trim()))
-            } else {
-                None
-            }
+        let is_superseded_tombstone = lines.iter().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with('#')
+                && (t.starts_with("status") || t.starts_with("standing") || t.starts_with("verdict"))
+                && t.contains("\"SUPERSEDED_HISTORICAL\"")
         });
+        if is_superseded_tombstone {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: 0,
+                line: 1,
+                column: 1,
+                kind: "receipt_integrity".to_string(),
+                construct: "superseded_historical_tombstone".to_string(),
+                context: "SUPERSEDED_HISTORICAL".to_string(),
+                message: "Receipt is marked SUPERSEDED_HISTORICAL tombstone".to_string(),
+            });
+        }
+        let alive_line = if is_superseded_tombstone {
+            None
+        } else {
+            lines.iter().enumerate().find_map(|(i, l)| {
+                if l.trim_start().starts_with('#') {
+                    None
+                } else if toml_alive_claim_re().is_match(l) {
+                    Some((i + 1, l.trim()))
+                } else {
+                    None
+                }
+            })
+        };
         if let Some((claim_ln, claim_txt)) = alive_line {
             for (idx, line) in lines.iter().enumerate() {
                 if line.trim_start().starts_with('#') {
@@ -218,7 +239,7 @@ pub fn scan_for_receipt_integrity(filepath: &str, content: &str) -> Vec<Observat
         });
     }
 
-    // 4. release_receipt.ex hashing only a tiny hardcoded @sources subset (RECEIPT-008)
+    // 4. release_receipt.ex hashing only a tiny hardcoded @sources subset (RECEIPT-012)
     let is_release_receipt_mod = filepath.ends_with("release_receipt.ex")
         || content.contains("ReleaseReceipt") && content.contains("@sources");
     if is_release_receipt_mod && lower_path.ends_with(".ex") {
@@ -244,7 +265,7 @@ pub fn scan_for_receipt_integrity(filepath: &str, content: &str) -> Vec<Observat
                         line: start_idx + 1,
                         column: 1,
                         kind: "receipt_integrity".to_string(),
-                        construct: "release_receipt_incomplete_binding".to_string(),
+                        construct: "release_receipt_hardcoded_sources".to_string(),
                         context: format!("@sources has {} hardcoded file entries", entry_count),
                         message: format!(
                             "ReleaseReceipt hashes a tiny hardcoded `@sources` subset ({} files) with no `Path.wildcard` or `git ls-files` binding — changes outside those {} files keep the same digest.",
@@ -253,6 +274,34 @@ pub fn scan_for_receipt_integrity(filepath: &str, content: &str) -> Vec<Observat
                     });
                 }
             }
+        }
+    }
+
+    // 5. COURT_LOG + cryptographic digest anchor (matches anti-llm-cheat exemption for RECEIPT-009)
+    let is_script = lower_path.ends_with(".sh")
+        || lower_path.ends_with(".bash")
+        || lower_path.ends_with(".zsh")
+        || lower_path.ends_with(".py");
+    if is_script {
+        let persists_log = content.contains("tee ")
+            || content.contains("> \"$")
+            || content.contains("COURT_LOG");
+        let digests_log = content.contains("sha512")
+            || content.contains("sha256")
+            || content.contains("blake3")
+            || content.contains("ni_sha512");
+        if persists_log && digests_log {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: 0,
+                line: 1,
+                column: 1,
+                kind: "receipt_integrity".to_string(),
+                construct: "court_log_digest_anchor".to_string(),
+                context: "COURT_LOG + digest anchor".to_string(),
+                message: "Script persists and cryptographically digests test log".to_string(),
+            });
         }
     }
 
@@ -362,7 +411,12 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
         }
 
         // RECEIPT-006: TOML receipt claiming ALIVE/ALIVE_PHASE0 with non-zero *_exit
-        if o.construct == "toml_receipt_alive_with_nonzero_exit" {
+        if o.construct == "toml_receipt_alive_with_nonzero_exit"
+            && !obs.iter().any(|other| {
+                other.file_path == o.file_path
+                    && other.construct == "superseded_historical_tombstone"
+            })
+        {
             diags.push(AntiLlmDiagnostic {
                 code: "ANTI-LLM-RECEIPT-006".to_string(),
                 category: "receipt".to_string(),
@@ -397,7 +451,7 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
             });
         }
 
-        // RECEIPT-008: release_receipt / bin/receipt missing clean-tree check or tiny hardcoded @sources
+        // RECEIPT-008: bin/receipt missing clean-tree check
         if o.construct == "release_receipt_incomplete_binding" {
             diags.push(AntiLlmDiagnostic {
                 code: "ANTI-LLM-RECEIPT-008".to_string(),
@@ -406,12 +460,30 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
                 line: o.line,
                 column: o.column,
                 message: o.message.clone(),
-                forbidden_implication: "PartialOrDirtyTreeReceipt => ExactHeadReleaseBinding".to_string(),
+                forbidden_implication: "DirtyTreeReceipt => ExactHeadReleaseBinding".to_string(),
                 blocking: true,
                 required_correction:
-                    "Require a clean working tree (`git status --porcelain` / `git diff --quiet`) in `bin/receipt` and hash the full tracked source set (e.g. `git ls-files` or `Path.wildcard`) in `ReleaseReceipt`.".to_string(),
+                    "Require a clean working tree (`git status --porcelain` / `git diff --quiet`) in `bin/receipt` before sealing.".to_string(),
                 required_next_proof:
-                    "Confirm dirtying any tracked file causes `bin/receipt` to refuse and changes the receipt digest.".to_string(),
+                    "Confirm dirtying any tracked file causes `bin/receipt` to refuse.".to_string(),
+            });
+        }
+
+        // RECEIPT-012: release_receipt.ex tiny hardcoded @sources subset
+        if o.construct == "release_receipt_hardcoded_sources" {
+            diags.push(AntiLlmDiagnostic {
+                code: "ANTI-LLM-RECEIPT-012".to_string(),
+                category: "receipt".to_string(),
+                file_path: o.file_path.clone(),
+                line: o.line,
+                column: o.column,
+                message: o.message.clone(),
+                forbidden_implication: "PartialSourceList => ExactHeadReleaseBinding".to_string(),
+                blocking: true,
+                required_correction:
+                    "Hash the full tracked source set (e.g. `git ls-files` or `Path.wildcard`) in `ReleaseReceipt` instead of a tiny hardcoded `@sources` list.".to_string(),
+                required_next_proof:
+                    "Confirm modifying any tracked source file changes the receipt digest.".to_string(),
             });
         }
 
@@ -423,7 +495,9 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
                 other.file_path == o.file_path
                     && (other.kind == "receipt_json"
                         || other.construct == "raw_command"
-                        || other.construct == "output_digest")
+                        || other.construct == "output_digest"
+                        || other.construct == "court_log_digest_anchor"
+                        || other.construct == "superseded_historical_tombstone")
             });
             let is_evidence_surface = [".md", ".txt", ".json", ".jsonl", ".toml", ".sh", ".py", ".log"]
                 .iter()
@@ -544,7 +618,7 @@ end
 "#;
         let diags = evaluate(&scan_for_receipt_integrity("lib/ash_pplan/release_receipt.ex", bad));
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "ANTI-LLM-RECEIPT-008");
+        assert_eq!(diags[0].code, "ANTI-LLM-RECEIPT-012");
         assert!(diags[0].message.contains("5 files"));
     }
 

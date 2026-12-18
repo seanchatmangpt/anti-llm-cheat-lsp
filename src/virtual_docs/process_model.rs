@@ -37,24 +37,12 @@ fn activity_of(d: &AntiLlmDiagnostic) -> &'static str {
     }
 }
 
-/// Build per-case traces from diagnostics.
-/// Case = file_path.  Trace = sorted activities for that file, ending with
-/// a synthetic `ScanComplete` event that every conformant trace must have.
+/// Build per-case traces from diagnostics without fabricating synthetic
+/// `ScanComplete` events or empty placeholder cases.
 fn build_traces(diagnostics: &[AntiLlmDiagnostic]) -> HashMap<String, Vec<String>> {
     let mut case_activities: HashMap<String, Vec<String>> = HashMap::new();
     for d in diagnostics {
         case_activities.entry(d.file_path.clone()).or_default().push(activity_of(d).to_string());
-    }
-    // Append ScanComplete to every case — the normative terminal activity.
-    for activities in case_activities.values_mut() {
-        activities.push("ScanComplete".to_string());
-    }
-    // Synthetic catch-all case if no diagnostics.
-    if case_activities.is_empty() {
-        case_activities
-            .entry("_workspace".to_string())
-            .or_default()
-            .push("ScanComplete".to_string());
     }
     case_activities
 }
@@ -185,15 +173,26 @@ pub fn render(diagnostics: &[AntiLlmDiagnostic]) -> String {
     let case_count = traces.len();
     let total_transitions: usize = dfg.edges.values().sum();
 
-    // Fitness: fraction of cases with no violations.
+    // Fitness: UNKNOWN when no cases exist or when ScanComplete completion
+    // evidence is missing (diagnostics alone do not carry completion events).
+    let has_completion_evidence =
+        !traces.is_empty() && traces.values().all(|t| t.iter().any(|a| a == "ScanComplete"));
     let violating_cases: std::collections::HashSet<&str> =
         violations.iter().map(|v| v.case_id.as_str()).collect();
-    let conformant_cases = case_count.saturating_sub(violating_cases.len());
-    let fitness =
-        if case_count == 0 { 1.0_f64 } else { conformant_cases as f64 / case_count as f64 };
-    let fitness_pct = (fitness * 100.0).round() as u32;
-
-    let conformance_status = if violations.is_empty() { "CANDIDATE" } else { "PARTIAL" };
+    let (conformance_status, fitness_display) = if case_count == 0 {
+        ("UNKNOWN", "UNKNOWN (no diagnostic observations provided)".to_string())
+    } else if !has_completion_evidence {
+        (
+            "PARTIAL",
+            "UNKNOWN (ScanComplete completion events not present in diagnostic input)".to_string(),
+        )
+    } else {
+        let conformant_cases = case_count.saturating_sub(violating_cases.len());
+        let fitness = conformant_cases as f64 / case_count as f64;
+        let fitness_pct = (fitness * 100.0).round() as u32;
+        let status = if violations.is_empty() { "CANDIDATE" } else { "PARTIAL" };
+        (status, format!("{fitness_pct}%"))
+    };
 
     let mut md = format!(
         "# Anti-LLM Detection Process Model\n\n\
@@ -202,7 +201,7 @@ pub fn render(diagnostics: &[AntiLlmDiagnostic]) -> String {
          **Activities (nodes):** {}  \n\
          **Arcs (edges):** {}  \n\
          **Transitions:** {total_transitions}  \n\
-         **Fitness:** {fitness_pct}%  \n\n\
+         **Fitness:** {fitness_display}  \n\n\
          > DFG extracted from {} live diagnostic observations via Van der Aalst DFG algorithm.\n\n",
         dfg.nodes.len(),
         dfg.edges.len(),
@@ -214,8 +213,10 @@ pub fn render(diagnostics: &[AntiLlmDiagnostic]) -> String {
     md.push('\n');
 
     md.push_str("## Declare Conformance Report\n\n");
-    if violations.is_empty() {
-        md.push_str("All traces conform to the normative detection model. Status: CANDIDATE\n\n");
+    if case_count == 0 {
+        md.push_str("No diagnostic observations or scan-completion events were supplied. Status: UNKNOWN\n\n");
+    } else if violations.is_empty() {
+        md.push_str("No constraint violations observed in supplied traces. Status: CANDIDATE\n\n");
     } else {
         md.push_str(&format!(
             "**{} violation(s) detected** across {} case(s). Status: PARTIAL\n\n",
@@ -253,7 +254,7 @@ pub fn render(diagnostics: &[AntiLlmDiagnostic]) -> String {
     md.push_str("| `ProcessViolationDetected` | `WASM4PM-*` |\n");
     md.push_str("| `GgenViolationDetected` | `GGEN-*` |\n");
     md.push_str("| `CheatDetected` | (all other codes) |\n");
-    md.push_str("| `ScanComplete` | Synthetic terminal — added to every case |\n");
+    md.push_str("| `ScanComplete` | Not emitted by `AntiLlmDiagnostic` alone — completion is UNKNOWN without real completion events |\n");
 
     md
 }

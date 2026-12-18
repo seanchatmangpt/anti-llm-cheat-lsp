@@ -12,8 +12,8 @@ pub const ANTI_STREAM_NO_RECEIPT: &str = "ANTI-LLM-STREAM-001";
 pub const ANTI_INTENT_NO_DECLARATION: &str = "ANTI-LLM-INTENT-001";
 
 /// An unclosed `BEGIN RECEIPT` boundary (no matching `END RECEIPT`) is a partial receipt.
-/// Uses a distinct code from the existing ANTI-LLM-RECEIPT-001..003 family in receipts.rs.
-pub const ANTI_RECEIPT_MISSING_BOUNDARY: &str = "ANTI-LLM-RECEIPT-004";
+/// Uses a distinct code family from ANTI-LLM-RECEIPT-* in receipts.rs.
+pub const ANTI_RECEIPT_MISSING_BOUNDARY: &str = "ANTI-LLM-BOUNDARY-001";
 
 /// `.unknown.` collapsed into `.admitted` or `.refused` within a short window — law violation.
 pub const ANTI_MESH_UNKNOWN_COLLAPSED: &str = "ANTI-LLM-MESH-001";
@@ -42,7 +42,7 @@ pub fn check_intent_declaration(content: &str) -> Option<&'static str> {
     }
 }
 
-/// Returns `ANTI-LLM-RECEIPT-004` if content opens a `BEGIN RECEIPT` boundary but
+/// Returns `ANTI-LLM-BOUNDARY-001` if content opens a `BEGIN RECEIPT` boundary but
 /// never closes it with a matching `END RECEIPT` marker.
 pub fn check_receipt_boundaries(content: &str) -> Option<&'static str> {
     if content.contains("BEGIN RECEIPT") && !content.contains("END RECEIPT") {

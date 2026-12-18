@@ -20,6 +20,14 @@ fn extract_quoted_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(&line[start..end])
 }
 
+/// True when a dependency declaration inherits version/features from
+/// `[workspace.dependencies]` (e.g. `foo = { workspace = true }` or
+/// `foo.workspace = true`). The workspace root declaration is checked instead.
+fn is_workspace_inherited(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("workspace=true")
+}
+
 pub fn parse_cargo_toml(filepath: &str, content: &str) -> Vec<Observation> {
     let mut obs = Vec::new();
     let mut in_workspace_package = false;
@@ -117,7 +125,7 @@ pub fn parse_cargo_toml(filepath: &str, content: &str) -> Vec<Observation> {
     });
     for (line_idx, line) in content.lines().enumerate() {
         let t = line.trim();
-        if t.starts_with('#') {
+        if t.starts_with('#') || is_workspace_inherited(t) {
             continue;
         }
         if has_zeroize_dep && t.starts_with("aes-gcm =") && !t.contains("\"zeroize\"") {

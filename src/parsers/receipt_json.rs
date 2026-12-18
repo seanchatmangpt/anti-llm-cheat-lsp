@@ -6,6 +6,11 @@ pub fn parse_receipt_json(filepath: &str, content: &str) -> Vec<Observation> {
     let mut obs = Vec::new();
 
     if let Ok(val) = serde_json::from_str::<Value>(content) {
+        // Recognize CycloneDX CBOM documents so they are not misread as Gall receipts.
+        if val.get("bomFormat").and_then(|v| v.as_str()) == Some("CycloneDX") {
+            return obs;
+        }
+
         // Enforce required fields
         let required_fields = [
             "digest",
@@ -88,9 +93,9 @@ pub fn parse_receipt_json(filepath: &str, content: &str) -> Vec<Observation> {
             }
         }
 
-        // Enforce BLAKE3 for Gall receipts
+        // Enforce BLAKE3 / SHA-256 / SHA-512 for receipts
         if let Some(alg) = val.get("digest_algorithm").and_then(|a| a.as_str()) {
-            if alg != "BLAKE3" && alg != "SHA-256" {
+            if alg != "BLAKE3" && alg != "SHA-256" && alg != "SHA-512" {
                 obs.push(Observation {
                     file_path: filepath.to_string(),
                     start_byte: 0,
@@ -101,7 +106,7 @@ pub fn parse_receipt_json(filepath: &str, content: &str) -> Vec<Observation> {
                     construct: "invalid digest_algorithm".to_string(),
                     context: content.to_string(),
                     message: format!(
-                        "Receipt uses invalid digest algorithm '{}'; expected BLAKE3 or SHA-256",
+                        "Receipt uses invalid digest algorithm '{}'; expected BLAKE3, SHA-256, or SHA-512",
                         alg
                     ),
                 });

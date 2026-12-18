@@ -407,10 +407,10 @@ pub fn evaluate(
             });
         }
 
-        // CHEAT-006: printing GATE FAILURE / BENCH FAILURE without non-zero exit or panic
+        // CHEAT-009: printing GATE FAILURE / BENCH FAILURE without non-zero exit or panic
         if o.construct == "bench_gate_failure_no_exit" {
             diags.push(AntiLlmDiagnostic {
-                code: "ANTI-LLM-CHEAT-006".to_string(),
+                code: "ANTI-LLM-CHEAT-009".to_string(),
                 category: "determinism".to_string(),
                 file_path: o.file_path.clone(),
                 line: o.line,
@@ -550,18 +550,13 @@ pub fn scan_counting_alloc_bench(filepath: &str, content: &str) -> Vec<Observati
 /// Detect CT disassembly gates whose `RE_ZERO` accepts x86_64 register
 /// zero-idioms (`xor %eax, %eax`, `pxor`) as proof of a memory zero store (`ANTI-LLM-CHEAT-007`).
 pub fn scan_ct_disasm_re_zero(filepath: &str, content: &str) -> Vec<Observation> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| {
-            Regex::new(
-                r#"(?i)\bRE_ZERO(?:IZE)?\s*=.*(?:(?:xor[bwlq]?|sub[bwlq]?|v?pxor|xorps|xorpd)(?:\\s\+|\s+)%(?:e|r|[xyz]mm)(?:\[[^\]]+\]\+|[a-z0-9]+))"#,
-            )
-            .ok()
-        })
-        .as_ref()
-    else {
-        return Vec::new();
-    };
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\bRE_ZERO(?:IZE)?\s*=.*(?:(?:xor[bwlq]?|sub[bwlq]?|v?pxor|xorps|xorpd)(?:\\s\+|\s+)%(?:e|r|[xyz]mm)(?:\[[^\]]+\]\+|[a-z0-9]+))"#,
+        )
+        .expect("invalid static regex: ct disasm RE_ZERO")
+    });
     let mut obs = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
     for (idx, line) in lines.iter().enumerate() {
@@ -894,7 +889,7 @@ fn main() {
         assert_eq!(obs[0].line, 6);
         let diags = evaluate(&obs, &crate::config::AntiLlmConfig::default());
         assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, "ANTI-LLM-CHEAT-006");
+        assert_eq!(diags[0].code, "ANTI-LLM-CHEAT-009");
         assert!(diags[0].blocking);
     }
 

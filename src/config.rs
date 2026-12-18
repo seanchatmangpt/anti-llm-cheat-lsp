@@ -49,7 +49,9 @@ pub struct AntiLlmConfig {
     pub forbidden_string_patterns: Vec<ForbiddenPattern>,
     #[serde(default)]
     pub allowed_suppression_paths: Vec<String>,
-    /// Standing-index enforcement (`ANTI-LLM-STANDING-000..006`). `None` when
+    /// Standing-index enforcement (`ANTI-LLM-STANDING-000..010`; index-backed
+    /// rules `000..006`, while currently `src/rules/standing.rs` defines
+    /// `000..009` and runs `007..009` unconditionally). `None` when
     /// the repo has not opted in (no `[standing]` table in `anti.toml`) —
     /// in that state the index is never loaded and `ANTI-LLM-STANDING-000`
     /// never fires, matching the default-off convention used by every other
@@ -57,6 +59,11 @@ pub struct AntiLlmConfig {
     /// `structural_check_paths` all default to an empty/inert state).
     #[serde(default)]
     pub standing: Option<StandingConfig>,
+    /// Populated when a config file exists on disk but could not be read or
+    /// parsed. Callers that want strict fail-closed handling should use
+    /// [`Self::try_load_from_dir`] or inspect this field.
+    #[serde(skip)]
+    pub load_error: Option<String>,
 }
 
 /// Configuration for CLAIM-004 victory language detection.
@@ -91,7 +98,7 @@ pub struct TestConfig {
     pub structural_check_paths: Vec<String>,
 }
 
-/// Configuration for `ANTI-LLM-STANDING-000..006` (claim-vs-standing-index
+/// Configuration for `ANTI-LLM-STANDING-000..010` (claim-vs-standing-index
 /// enforcement). Only present in `AntiLlmConfig` when the repo's `anti.toml`
 /// has a `[standing]` table; absence means the check is off.
 #[derive(Debug, Clone, Deserialize)]
@@ -124,9 +131,11 @@ fn default_max_index_age_secs() -> u64 {
 }
 
 impl AntiLlmConfig {
-    /// Load config from `anti-llm.toml` in `dirpath`. Returns a default
-    /// (all-empty) config if the file is absent or unparseable.
-    pub fn load_from_dir(dirpath: &str) -> Self {
+    /// Load config from `anti.toml` (or legacy `anti-llm.toml`) in `dirpath`.
+    ///
+    /// Returns `Ok(Self::default())` when no config file is present. Returns
+    /// `Err` if a config file exists but cannot be read or fails to parse.
+    pub fn try_load_from_dir(dirpath: &str) -> Result<Self, String> {
         // Prefer anti.toml; fall back to anti-llm.toml for backwards compat.
         let config_path = {
             let p = Path::new(dirpath).join("anti.toml");
@@ -137,13 +146,27 @@ impl AntiLlmConfig {
             }
         };
         if !config_path.is_file() {
-            return Self::default();
+            return Ok(Self::default());
         }
-        let content = match std::fs::read_to_string(&config_path) {
-            Ok(c) => c,
-            Err(_) => return Self::default(),
-        };
-        star_toml::from_str(&content).unwrap_or_default()
+        let content = std::fs::read_to_string(&config_path)
+            .map_err(|e| format!("failed to read config '{}': {e}", config_path.display()))?;
+        star_toml::from_str(&content)
+            .map_err(|e| format!("failed to parse config '{}': {e}", config_path.display()))
+    }
+
+    /// Load config from `anti.toml` (or legacy `anti-llm.toml`) in `dirpath`.
+    ///
+    /// If the file is absent, returns `Self::default()` with `load_error: None`.
+    /// If the file exists but cannot be read or parsed, prints the error to
+    /// stderr and records it in `load_error` rather than silently discarding it.
+    pub fn load_from_dir(dirpath: &str) -> Self {
+        match Self::try_load_from_dir(dirpath) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("error: {err}");
+                Self { load_error: Some(err), ..Self::default() }
+            }
+        }
     }
 
     /// Returns true if `file_path` matches any configured surface non-blocking
@@ -192,5 +215,34 @@ mod standing_config_tests {
                 .unwrap();
         let s = cfg.standing.expect("[standing] table should deserialize to Some");
         assert_eq!(s.index_path, "fixtures/standing/standing.json");
+    }
+
+    #[test]
+    fn invalid_config_surfaces_error_instead_of_silent_default() {
+        let dir = std::env::temp_dir()
+            .join(format!("anti_llm_bad_cfg_{}_{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("anti.toml");
+        std::fs::write(&cfg_path, "[standing\nindex_path = \"broken\"\n").unwrap();
+
+        let err = AntiLlmConfig::try_load_from_dir(dir.to_str().unwrap());
+        assert!(err.is_err(), "malformed anti.toml must return Err");
+
+        let loaded = AntiLlmConfig::load_from_dir(dir.to_str().unwrap());
+        assert!(loaded.load_error.is_some(), "load_from_dir must record load_error");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn absent_config_returns_ok_without_load_error() {
+        let dir = std::env::temp_dir()
+            .join(format!("anti_llm_no_cfg_{}_{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = AntiLlmConfig::try_load_from_dir(dir.to_str().unwrap()).unwrap();
+        assert!(cfg.load_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

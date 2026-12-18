@@ -10,7 +10,7 @@ homepage = "https://github.com/seanchatmangpt/lsp-max"
 repository = "https://github.com/seanchatmangpt/lsp-max"
 categories = ["development-tools", "command-line-utilities"]
 keywords = ["lsp", "process-mining", "anti-cheat", "conformance", "ocel"]
-publish = true
+publish = false
 
 [package.metadata.docs.rs]
 all-features = true
@@ -73,6 +73,8 @@ name = "perf_refactors"
 harness = false
 
 [patch.crates-io]
+# Retained because Cargo.lock resolves wasm4pm v26.12.2 transitively via
+# wasm4pm-compat's "wasm4pm" feature; removing breaks --locked builds.
 wasm4pm = { path = "../wasm4pm/wasm4pm" }
 wasm4pm-compat = { path = "../wasm4pm-compat" }
 lsp-types-max = { path = "../lsp-types-max" }

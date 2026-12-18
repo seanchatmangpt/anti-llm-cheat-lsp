@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 use serde_json::{json, Value};
 use wasm4pm_compat::ocel::{
@@ -101,13 +101,25 @@ fn slug(s: &str) -> String {
     s.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
 }
 
-/// Legacy stub kept for backward compatibility — delegates to `detections_to_ocel(&[])`.
+/// Build the static compatibility OCEL schema log using `"."` as the
+/// repository path placeholder. Prefer [`detections_to_ocel`] for live scan
+/// findings and [`generate_anti_llm_ocel_log_for_dir`] when a root directory
+/// is known.
 pub fn generate_anti_llm_ocel_log() -> OCEL {
+    generate_anti_llm_ocel_log_for_dir(".")
+}
+
+/// Build the compatibility OCEL schema log bound to `dir`.
+///
+/// Hardcoded host paths, fabricated digest values, and premature completion
+/// statuses are intentionally omitted; digest verification lives in the
+/// receipt written by [`write_ocel_outputs`].
+pub fn generate_anti_llm_ocel_log_for_dir(dir: &str) -> OCEL {
     // 1. Create Objects
     let objects = vec![
         OCELObject::new("repo_lsp_max".to_string(), "Repository")
             .with_attribute(OCELEventAttribute::string("name", "lsp-max".to_string()))
-            .with_attribute(OCELEventAttribute::string("path", "/Users/sac/lsp-max".to_string())),
+            .with_attribute(OCELEventAttribute::string("path", dir.to_string())),
         OCELObject::new("crate_anti_llm_cheat_lsp".to_string(), "Crate")
             .with_attribute(OCELEventAttribute::string("name", "anti-llm-cheat-lsp".to_string())),
         OCELObject::new("file_server_rs".to_string(), "File").with_attribute(
@@ -124,10 +136,7 @@ pub fn generate_anti_llm_ocel_log() -> OCEL {
             .with_attribute(OCELEventAttribute::integer("line", 42)),
         OCELObject::new("cp_ocel_compat_001".to_string(), "Checkpoint")
             .with_attribute(OCELEventAttribute::string("name", "OCEL-COMPAT-001".to_string()))
-            .with_attribute(OCELEventAttribute::string(
-                "status",
-                "PROCESS_EVIDENCE_COMPLETE".to_string(),
-            )),
+            .with_attribute(OCELEventAttribute::string("status", "UNKNOWN".to_string())),
         OCELObject::new("diag_code_ocel_001".to_string(), "DiagnosticCode")
             .with_attribute(OCELEventAttribute::string("code", "ANTI-LLM-OCEL-001".to_string())),
         OCELObject::new("forbidden_imp_ocel_001".to_string(), "ForbiddenImplication")
@@ -149,7 +158,7 @@ pub fn generate_anti_llm_ocel_log() -> OCEL {
         ),
         OCELObject::new("digest_ocel_json".to_string(), "Digest")
             .with_attribute(OCELEventAttribute::string("algorithm", "BLAKE3".to_string()))
-            .with_attribute(OCELEventAttribute::string("value", "temp_val".to_string())),
+            .with_attribute(OCELEventAttribute::string("value", "UNCOMPUTED".to_string())),
         OCELObject::new("feature_row_001".to_string(), "Lsp318FeatureRow").with_attribute(
             OCELEventAttribute::string("name", "lsp318-feature-row-001".to_string()),
         ),
@@ -262,25 +271,68 @@ pub fn generate_anti_llm_ocel_log() -> OCEL {
     }
 }
 
+/// Fallibly serialize an [`OCEL`] log to a JSON [`Value`].
+pub fn try_serialize_ocel_log(log: &OCEL) -> Result<Value, serde_json::Error> {
+    serde_json::to_value(log)
+}
+
+/// Serialize an [`OCEL`] log to a JSON [`Value`], returning [`Value::Null`] if
+/// serialization fails. Prefer [`try_serialize_ocel_log`] when errors must be
+/// surfaced.
 pub fn serialize_ocel_log(log: &OCEL) -> Value {
-    serde_json::to_value(log).unwrap()
+    try_serialize_ocel_log(log).unwrap_or(Value::Null)
+}
+
+/// Atomically write `bytes` to `path` via sibling temp file, `sync_all`, and
+/// `rename`. Removes the temp file on failure.
+pub fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("output");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{}", std::process::id(), uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
 }
 
 pub fn write_ocel_outputs(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
     let base_dir = Path::new(dir).join("ocel");
     fs::create_dir_all(&base_dir)?;
 
-    // Serialize OCEL once; hash the final content so receipt and file are consistent.
+    // Serialize and validate OCEL before touching target files; hash the final
+    // bytes so receipt and file are consistent.
     let ocel_json_path = base_dir.join("anti_llm_cheat_lsp_ocel.json");
-    let ocel_log = generate_anti_llm_ocel_log();
-    let ocel_json = serialize_ocel_log(&ocel_log);
+    let ocel_log = generate_anti_llm_ocel_log_for_dir(dir);
+    let ocel_json = try_serialize_ocel_log(&ocel_log)?;
     let ocel_content = serde_json::to_string_pretty(&ocel_json)?;
+    parse_and_validate_ocel_json(&ocel_content).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("serialized OCEL JSON failed validation: {e}"),
+        )
+    })?;
     let hash_val = blake3::hash(ocel_content.as_bytes()).to_hex().to_string();
-    fs::write(&ocel_json_path, &ocel_content)?;
+    write_file_atomic(&ocel_json_path, ocel_content.as_bytes())?;
 
-    // Write Gap Report
+    // Write Gap Report — honest status since this static export does not run gap analysis.
     let gap_report_path = base_dir.join("ocel_gap_report.md");
-    fs::write(&gap_report_path, "# OCEL Gap Report\n\nNo gaps found. All systems functional.")?;
+    let gap_report = "# OCEL Gap Report\n\nStatus: UNKNOWN\n\nGap analysis was not executed by this static OCEL template export. Run a full workspace scan to evaluate live findings.\n";
+    write_file_atomic(&gap_report_path, gap_report.as_bytes())?;
 
     // Write Receipt — digest covers the exact bytes written to the OCEL JSON file.
     let receipt_path = base_dir.join("anti_llm_cheat_lsp_ocel.receipt.json");
@@ -288,13 +340,19 @@ pub fn write_ocel_outputs(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
         "digest": hash_val,
         "digest_algorithm": "BLAKE3",
         "boundary": "crates/anti-llm-cheat-lsp/ocel",
-        "checkpoint": "OCEL-COMPAT-001"
+        "checkpoint": "OCEL-COMPAT-001",
+        "status": "UNVERIFIED"
     });
-    fs::write(&receipt_path, serde_json::to_string_pretty(&receipt_json)?)?;
+    let receipt_content = serde_json::to_string_pretty(&receipt_json)?;
+    write_file_atomic(&receipt_path, receipt_content.as_bytes())?;
 
     Ok(())
 }
 
 pub fn parse_and_validate_ocel_json(json_str: &str) -> Result<OCEL, String> {
-    serde_json::from_str(json_str).map_err(|e| e.to_string())
+    let val: Value = serde_json::from_str(json_str).map_err(|e| e.to_string())?;
+    if !val.is_object() {
+        return Err("OCEL payload must be a JSON object".to_string());
+    }
+    serde_json::from_value(val).map_err(|e| e.to_string())
 }

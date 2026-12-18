@@ -66,17 +66,12 @@ const HOLLOW_PATTERNS: &[(&str, &str, &str, bool)] = &[
         "Empty closure boxed as implementation — hollow by law",
         true,
     ),
-    // HOLLOW-013/014: false-success returns — empty vec/Some masked as valid LSP response (blocking)
+    // HOLLOW-013: false-success return — empty vec masked as valid LSP response (blocking).
+    // HOLLOW-014 is reserved for `.unwrap_or([0xFF...])`.
     (
         "Ok(vec![])",
         "ANTI-LLM-HOLLOW-013",
         "LSP handler returning Ok(vec![]) — empty success is a false-success stub",
-        true,
-    ),
-    (
-        "Ok(Some(vec![]))",
-        "ANTI-LLM-HOLLOW-014",
-        "LSP handler returning Ok(Some(vec![])) — empty Some is a false-success stub",
         true,
     ),
 ];
@@ -330,16 +325,11 @@ pub fn scan_for_silent_try_swallow(filepath: &str, content: &str) -> Vec<Observa
     if !filepath.ends_with(".rs") {
         return Vec::new();
     }
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| {
-            Regex::new(r"\blet\s+_\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*try_[A-Za-z0-9_]+\s*\(")
-                .ok()
-        })
-        .as_ref()
-    else {
-        return Vec::new();
-    };
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\blet\s+_\s*=\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)*try_[A-Za-z0-9_]+\s*\(")
+            .expect("invalid static regex: silent try swallow")
+    });
     let mut obs = Vec::new();
     for (line_idx, line) in content.lines().enumerate() {
         let code = strip_rust_line_comment(line);

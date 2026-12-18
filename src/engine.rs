@@ -170,7 +170,13 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
 
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
-        Err(_) => return obs,
+        Err(err) => {
+            eprintln!(
+                "[anti-llm-cheat-lsp] warning: failed to read '{}': {}",
+                filepath, err
+            );
+            return obs;
+        }
     };
 
     let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or_default();
@@ -393,9 +399,10 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
         }
 
         // STRANGE-008: println! in non-test production .rs code (debug output left in)
-        // STRANGE-009: #[cfg(test)] wrapping production logic (law evasion)
+        // STRANGE-021: #[cfg(test)] wrapping production logic (skip clean standard inline `mod tests`)
         if !is_self_excluded && !is_rule_or_parser_src && !is_test_file {
-            for (line_idx, line) in content.lines().enumerate() {
+            let lines: Vec<&str> = content.lines().collect();
+            for (line_idx, line) in lines.iter().enumerate() {
                 let line_num = line_idx + 1;
                 let trimmed = line.trim();
                 if trimmed.contains("println!(") && !trimmed.starts_with("//") {
@@ -411,7 +418,9 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
                         message: format!("println! on line {} in production code", line_num),
                     });
                 }
-                if trimmed.starts_with("#[cfg(test)]") {
+                if trimmed.starts_with("#[cfg(test)]")
+                    && !is_clean_inline_cfg_test_mod(&lines, line_idx)
+                {
                     obs.push(Observation {
                         file_path: filepath.to_string(),
                         start_byte: 0,
@@ -600,6 +609,64 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
     obs
 }
 
+/// Returns true if a `#[cfg(test)]` attribute annotates a standard inline
+/// `mod tests` / `mod test` unit test module (or external `mod tests;` file)
+/// containing no cheating patterns.
+fn is_clean_inline_cfg_test_mod(lines: &[&str], cfg_line_idx: usize) -> bool {
+    let mut mod_line_idx = None;
+    for (offset, line) in lines[cfg_line_idx + 1..].iter().take(4).enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
+            continue;
+        }
+        if t == "mod tests {"
+            || t == "mod test {"
+            || t.starts_with("mod tests {")
+            || t.starts_with("mod test {")
+            || t == "mod tests;"
+            || t == "mod test;"
+        {
+            mod_line_idx = Some(cfg_line_idx + 1 + offset);
+        }
+        break;
+    }
+    let Some(start) = mod_line_idx else {
+        return false;
+    };
+    if lines[start].trim().ends_with(';') {
+        return true;
+    }
+    let mut depth: i32 = 0;
+    let mut saw_open = false;
+    for line in &lines[start..] {
+        let code = line.split("//").next().unwrap_or(line);
+        for ch in code.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    saw_open = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if code.contains("unimplemented!()")
+            || code.contains("todo!()")
+            || code.contains("todo!(\"")
+            || code.contains("assert!(true)")
+            || code.contains("assert!(true,")
+            || code.contains("#[ignore]")
+            || code.contains("#[allow(")
+        {
+            return false;
+        }
+        if saw_open && depth <= 0 {
+            return true;
+        }
+    }
+    false
+}
+
 // ── Config-pattern scanner ─────────────────────────────────────────────────────
 
 /// Returns true if `filepath` matches any of the glob patterns in `files`.
@@ -633,7 +700,23 @@ pub fn apply_config_patterns(
         }
         let re = match Regex::new(&fp.pattern) {
             Ok(r) => r,
-            Err(_) => continue, // skip invalid patterns
+            Err(err) => {
+                obs.push(Observation {
+                    file_path: filepath.to_string(),
+                    start_byte: 0,
+                    end_byte: 0,
+                    line: 1,
+                    column: 1,
+                    kind: "config_error".to_string(),
+                    construct: fp.name.clone(),
+                    context: fp.pattern.clone(),
+                    message: format!(
+                        "Invalid regex '{}' for forbidden_string_patterns '{}': {}",
+                        fp.pattern, fp.name, err
+                    ),
+                });
+                continue;
+            }
         };
         for mat in re.find_iter(content) {
             let line = byte_to_line(&line_index, mat.start());
@@ -674,18 +757,58 @@ pub fn scan_directory_with_config(dirpath: &str, config: &AntiLlmConfig) -> Vec<
         .filter_entry(|e| e.file_name().to_string_lossy() != "fixtures")
         .build();
 
-    for entry in walker.flatten() {
+    for entry_res in walker {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(err) => {
+                let err_msg = format!(
+                    "Failed to traverse directory entry under '{}': {}",
+                    dirpath, err
+                );
+                eprintln!("[anti-llm-cheat-lsp] warning: {}", err_msg);
+                obs.push(Observation {
+                    file_path: dirpath.to_string(),
+                    start_byte: 0,
+                    end_byte: 0,
+                    line: 1,
+                    column: 1,
+                    kind: "scan_error".to_string(),
+                    construct: "walk_error".to_string(),
+                    context: dirpath.to_string(),
+                    message: err_msg,
+                });
+                continue;
+            }
+        };
         if entry.path().is_file() {
             let fp = entry.path().to_string_lossy();
             obs.extend(scan_file(&fp));
             // Apply config forbidden_string_patterns
             if !config.forbidden_string_patterns.is_empty() {
-                if let Ok(content) = fs::read_to_string(entry.path()) {
-                    obs.extend(apply_config_patterns(
-                        &fp,
-                        &content,
-                        &config.forbidden_string_patterns,
-                    ));
+                match fs::read_to_string(entry.path()) {
+                    Ok(content) => {
+                        obs.extend(apply_config_patterns(
+                            &fp,
+                            &content,
+                            &config.forbidden_string_patterns,
+                        ));
+                    }
+                    Err(err) => {
+                        let err_msg =
+                            format!("Failed to read '{}' for config patterns: {}", fp, err);
+                        eprintln!("[anti-llm-cheat-lsp] warning: {}", err_msg);
+                        obs.push(Observation {
+                            file_path: fp.to_string(),
+                            start_byte: 0,
+                            end_byte: 0,
+                            line: 1,
+                            column: 1,
+                            kind: "scan_error".to_string(),
+                            construct: "read_error".to_string(),
+                            context: fp.to_string(),
+                            message: err_msg,
+                        });
+                    }
                 }
             }
         }
@@ -754,6 +877,58 @@ pub fn evaluate_diagnostics_with_config(
 
     let has_non_victory_errors = diags.iter().any(|d| d.code != "ANTI-LLM-CLAIM-004");
     diags.extend(claims::evaluate(obs, &config.claim.domain_terms, has_non_victory_errors));
+
+    // Invalid user config regexes → blocking ANTI-LLM-CONFIG-001 (never fail open)
+    for o in obs.iter().filter(|o| o.kind == "config_error") {
+        diags.push(AntiLlmDiagnostic {
+            code: "ANTI-LLM-CONFIG-001".to_string(),
+            category: "config-pattern".to_string(),
+            file_path: o.file_path.clone(),
+            line: o.line,
+            column: o.column,
+            message: format!("[CONFIG] {}", o.message),
+            forbidden_implication: format!("InvalidConfigRegex({}) => SkippedCheck", o.construct),
+            blocking: true,
+            required_correction: format!(
+                "Fix the invalid regex '{}' in anti.toml forbidden_string_patterns.",
+                o.context
+            ),
+            required_next_proof: "Re-run the scan and verify all config regexes compile cleanly."
+                .to_string(),
+        });
+    }
+    for fp in &config.forbidden_string_patterns {
+        if let Err(err) = Regex::new(&fp.pattern) {
+            let already_reported = obs
+                .iter()
+                .any(|o| o.kind == "config_error" && o.construct == fp.name);
+            if !already_reported {
+                diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-CONFIG-001".to_string(),
+                    category: "config-pattern".to_string(),
+                    file_path: "anti.toml".to_string(),
+                    line: 1,
+                    column: 1,
+                    message: format!(
+                        "[CONFIG] Invalid regex '{}' for forbidden_string_patterns '{}': {}",
+                        fp.pattern, fp.name, err
+                    ),
+                    forbidden_implication: format!(
+                        "InvalidConfigRegex({}) => SkippedCheck",
+                        fp.name
+                    ),
+                    blocking: true,
+                    required_correction: format!(
+                        "Fix the invalid regex '{}' in anti.toml forbidden_string_patterns.",
+                        fp.pattern
+                    ),
+                    required_next_proof:
+                        "Re-run the scan and verify all config regexes compile cleanly."
+                            .to_string(),
+                });
+            }
+        }
+    }
 
     // Config-driven forbidden_string_patterns → diagnostics
     for o in obs.iter().filter(|o| o.kind == "config_pattern") {

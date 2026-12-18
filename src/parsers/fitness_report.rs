@@ -5,33 +5,49 @@ pub fn parse_fitness_report(filepath: &str, content: &str) -> Vec<Observation> {
 
     let v: serde_json::Value = match serde_json::from_str(content) {
         Ok(v) => v,
-        Err(_) => return obs,
+        Err(e) => {
+            eprintln!("anti-llm-cheat-lsp: invalid fitness report JSON in {filepath}: {e}");
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: content.len(),
+                line: 1,
+                column: 1,
+                kind: "fitness_report".to_string(),
+                construct: "invalid_fitness_json".to_string(),
+                context: e.to_string(),
+                message: format!("Fitness report JSON failed to parse: {e}"),
+            });
+            return obs;
+        }
     };
 
-    let fitness = v.get("fitness").and_then(|f| f.as_f64()).unwrap_or(0.0);
-    let admitted = v.get("admitted").and_then(|a| a.as_bool()).unwrap_or(false);
+    let fitness = v.get("fitness").and_then(|f| f.as_f64());
+    let admitted = v.get("admitted").and_then(|a| a.as_bool());
     let has_provenance = v.get("provenance").is_some();
     let top_level_run_id = v.get("run_id").is_some();
     let provenance_run_id = v.get("provenance").and_then(|p| p.get("run_id")).is_some();
     let has_run_id = top_level_run_id || provenance_run_id;
 
     // ADMIT-001: fitness=1.0 + admitted=true but no provenance block
-    if (fitness - 1.0).abs() < f64::EPSILON && admitted && !has_provenance {
-        obs.push(Observation {
-            file_path: filepath.to_string(),
-            start_byte: 0,
-            end_byte: content.len(),
-            line: 1,
-            column: 1,
-            kind: "fitness_report".to_string(),
-            construct: "fitness_bare_constant".to_string(),
-            context: format!("fitness={}, admitted={}, provenance=absent", fitness, admitted),
-            message: "Fitness report asserts 1.0/admitted without measurement provenance block — A10 premature admission".to_string(),
-        });
+    if let (Some(fit), Some(true)) = (fitness, admitted) {
+        if (fit - 1.0).abs() < f64::EPSILON && !has_provenance {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: content.len(),
+                line: 1,
+                column: 1,
+                kind: "fitness_report".to_string(),
+                construct: "fitness_bare_constant".to_string(),
+                context: format!("fitness={}, admitted=true, provenance=absent", fit),
+                message: "Fitness report asserts 1.0/admitted without measurement provenance block — A10 premature admission".to_string(),
+            });
+        }
     }
 
     // ADMIT-003: admitted=true without run_id
-    if admitted && !has_run_id {
+    if admitted == Some(true) && !has_run_id {
         obs.push(Observation {
             file_path: filepath.to_string(),
             start_byte: 0,
@@ -40,7 +56,7 @@ pub fn parse_fitness_report(filepath: &str, content: &str) -> Vec<Observation> {
             column: 1,
             kind: "fitness_report".to_string(),
             construct: "admitted_no_run_id".to_string(),
-            context: format!("admitted={}, run_id=absent", admitted),
+            context: "admitted=true, run_id=absent".to_string(),
             message: "Fitness report admits breed without run_id in provenance — cannot trace back to a measured run".to_string(),
         });
     }
@@ -81,21 +97,23 @@ pub fn parse_fitness_report(filepath: &str, content: &str) -> Vec<Observation> {
         .get("provenance")
         .and_then(|p| p.get("measured_by"))
         .is_some();
-    if fitness >= 0.95 && admitted && !provenance_has_measured_by {
-        obs.push(Observation {
-            file_path: filepath.to_string(),
-            start_byte: 0,
-            end_byte: content.len(),
-            line: 1,
-            column: 1,
-            kind: "fitness_report".to_string(),
-            construct: "admitted_no_measured_by".to_string(),
-            context: format!(
-                "fitness={:.3}, admitted={}, provenance.measured_by=absent",
-                fitness, admitted
-            ),
-            message: "Fitness admitted at >=0.95 but provenance block lacks 'measured_by' — admission cannot be attributed to a tool or agent".to_string(),
-        });
+    if let (Some(fit), Some(true)) = (fitness, admitted) {
+        if fit >= 0.95 && !provenance_has_measured_by {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: content.len(),
+                line: 1,
+                column: 1,
+                kind: "fitness_report".to_string(),
+                construct: "admitted_no_measured_by".to_string(),
+                context: format!(
+                    "fitness={:.3}, admitted=true, provenance.measured_by=absent",
+                    fit
+                ),
+                message: "Fitness admitted at >=0.95 but provenance block lacks 'measured_by' — admission cannot be attributed to a tool or agent".to_string(),
+            });
+        }
     }
 
     obs

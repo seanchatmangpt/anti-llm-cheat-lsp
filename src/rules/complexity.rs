@@ -24,13 +24,6 @@ fn is_shell_path(filepath: &str, content: &str) -> bool {
         .is_some_and(|l| l.starts_with("#!") && (l.contains("sh") || l.contains("bash")))
 }
 
-fn is_elixir_path(filepath: &str) -> bool {
-    filepath.ends_with(".ex")
-        || filepath.ends_with(".exs")
-        || filepath.ends_with(".eex")
-        || filepath.ends_with(".tmpl")
-}
-
 fn shell_var_init_zero_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^([a-zA-Z_][a-zA-Z0-9_]*)=0\s*$").unwrap())
@@ -54,27 +47,16 @@ fn shell_if_checks_zero_re() -> &'static Regex {
     })
 }
 
-fn direct_store_module_ets_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\bMap\.get\(\s*[^,]+,\s*:store_module\s*,\s*(?:[A-Z][a-zA-Z0-9_]*\.)*Ets\s*\)")
-            .unwrap()
-    })
-}
-
 /// Scan shell scripts for the inner-loop `continue` + global `fail` bug
-/// (`ANTI-LLM-COMPLEXITY-001`) and Elixir/template files for direct
-/// `Map.get(..., :store_module, Ets)` fallbacks bypassing `Run.store_module/1`
-/// (`ANTI-LLM-COMPLEXITY-002`).
+/// (`ANTI-LLM-COMPLEXITY-001`).
+///
+/// Note: direct `Map.get(..., :store_module, Ets)` fallback detection lives
+/// solely under `ANTI-LLM-AUTH-005` in `rules::authority`.
 pub fn scan_for_complexity_smells(filepath: &str, content: &str) -> Vec<Observation> {
     let mut obs = Vec::new();
 
     if is_shell_path(filepath, content) {
         obs.extend(scan_shell_loop_fail_continue(filepath, content));
-    }
-
-    if is_elixir_path(filepath) {
-        obs.extend(scan_elixir_direct_store_module(filepath, content));
     }
 
     obs
@@ -177,75 +159,27 @@ fn scan_shell_loop_fail_continue(filepath: &str, content: &str) -> Vec<Observati
     obs
 }
 
-fn scan_elixir_direct_store_module(filepath: &str, content: &str) -> Vec<Observation> {
-    let mut obs = Vec::new();
-    for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('#') || trimmed.starts_with("<%#") {
-            continue;
-        }
-        if direct_store_module_ets_re().is_match(line) {
-            let line_num = line_idx + 1;
-            obs.push(Observation {
-                file_path: filepath.to_string(),
-                start_byte: 0,
-                end_byte: 0,
-                line: line_num,
-                column: 1,
-                kind: "complexity_smell".to_string(),
-                construct: "direct_store_module_ets_fallback".to_string(),
-                context: line.to_string(),
-                message: format!(
-                    "Direct `Map.get(..., :store_module, Ets)` fallback on line {} bypasses fail-closed `Run.store_module/1`",
-                    line_num
-                ),
-            });
-        }
-    }
-    obs
-}
-
 pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
     let mut diags = Vec::new();
 
     for o in obs {
         if o.kind == "complexity_smell" {
-            match o.construct.as_str() {
-                "shell_inner_continue_global_fail" => {
-                    diags.push(AntiLlmDiagnostic {
-                        code: "ANTI-LLM-COMPLEXITY-001".to_string(),
-                        category: "complexity".to_string(),
-                        file_path: o.file_path.clone(),
-                        line: o.line,
-                        column: o.column,
-                        message: o.message.clone(),
-                        forbidden_implication:
-                            "InnerContinueWithGlobalFail => OuterItemIsolated".to_string(),
-                        blocking: true,
-                        required_correction:
-                            "Track a per-outer-iteration flag (e.g. `pack_fail=0`), use `break` to exit the inner loop, and gate outer-loop follow-up checks on the per-item flag instead of the global `fail` flag.".to_string(),
-                        required_next_proof:
-                            "Verify a failing item still allows subsequent outer-loop items to run their full validation.".to_string(),
-                    });
-                }
-                "direct_store_module_ets_fallback" => {
-                    diags.push(AntiLlmDiagnostic {
-                        code: "ANTI-LLM-COMPLEXITY-002".to_string(),
-                        category: "complexity".to_string(),
-                        file_path: o.file_path.clone(),
-                        line: o.line,
-                        column: o.column,
-                        message: o.message.clone(),
-                        forbidden_implication:
-                            "MapGetStoreModuleEtsDefault => FailClosedStoreResolution".to_string(),
-                        blocking: true,
-                        required_correction:
-                            "Resolve the store module via `Run.store_module/1` instead of silently defaulting to `Ets` with `Map.get/3`.".to_string(),
-                        required_next_proof:
-                            "Verify missing or explicit-nil `:store_module` follows the fail-closed contract in `Run.store_module/1`.".to_string(),
-                    });
-                }
-                _ => {}
+            if o.construct == "shell_inner_continue_global_fail" {
+                diags.push(AntiLlmDiagnostic {
+                    code: "ANTI-LLM-COMPLEXITY-001".to_string(),
+                    category: "complexity".to_string(),
+                    file_path: o.file_path.clone(),
+                    line: o.line,
+                    column: o.column,
+                    message: o.message.clone(),
+                    forbidden_implication:
+                        "InnerContinueWithGlobalFail => OuterItemIsolated".to_string(),
+                    blocking: true,
+                    required_correction:
+                        "Track a per-outer-iteration flag (e.g. `pack_fail=0`), use `break` to exit the inner loop, and gate outer-loop follow-up checks on the per-item flag instead of the global `fail` flag.".to_string(),
+                    required_next_proof:
+                        "Verify a failing item still allows subsequent outer-loop items to run their full validation.".to_string(),
+                });
             }
             continue;
         }
@@ -459,8 +393,8 @@ exit $fail
     }
 
     #[test]
-    fn detects_direct_map_get_store_module_ets_fallback() {
-        // Red witness from compensations/dispatch.ex:40 and durable_saga_compensation.ex.eex:51
+    fn direct_map_get_store_module_ets_not_duplicated_here() {
+        // Owned solely by ANTI-LLM-AUTH-005 in rules::authority.
         let src = r#"
 def compensate(_reason, _args, context, _opts) do
   with %{durable: %{store: store, run_id: run_id} = durable} <- context,
@@ -471,11 +405,7 @@ def compensate(_reason, _args, context, _opts) do
 end
 "#;
         let obs = scan_for_complexity_smells("lib/ash_pplan/compensations/dispatch.ex", src);
-        assert_eq!(obs.len(), 1);
-        assert_eq!(obs[0].construct, "direct_store_module_ets_fallback");
-        let diags = evaluate(&obs);
-        assert_eq!(diags[0].code, "ANTI-LLM-COMPLEXITY-002");
-        assert!(diags[0].blocking);
+        assert!(obs.is_empty(), "expected no duplicate complexity obs, got {obs:?}");
     }
 
     #[test]

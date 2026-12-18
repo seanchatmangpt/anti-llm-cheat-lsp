@@ -9,6 +9,14 @@ fn bare_is_ok_assert_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\bassert!\s*\(.*\.\s*is_ok\s*\(\s*\)\s*[,)]").unwrap())
 }
 
+/// Returns true if a test assertion verifies secret redaction via a Debug
+/// witness check such as `format!("{:?}", val).contains("[REDACTED]")`.
+fn is_redacted_debug_witness_assert(context: &str) -> bool {
+    let compact: String = context.chars().filter(|c| !c.is_whitespace()).collect();
+    (compact.contains("format!(\"{:?}\",") || compact.contains("format!(\"{:#?}\","))
+        && compact.contains(".contains(\"[REDACTED]\")")
+}
+
 /// Returns true if a line is a bare `assert!(expr.is_ok())` (or with message)
 /// with no value extraction, and NOT an `is_ok_and(...)` predicate check.
 pub fn is_bare_is_ok_assert(line: &str) -> bool {
@@ -151,15 +159,11 @@ pub fn scan_for_vacuous_assert_true(filepath: &str, content: &str) -> Vec<Observ
 /// logs/reports claiming `test result: ok` with non-zero ignored test counts.
 pub fn scan_for_ignored_tests(filepath: &str, content: &str) -> Vec<Observation> {
     if filepath.ends_with(".rs") {
-        static RE: OnceLock<Option<Regex>> = OnceLock::new();
-        let Some(re) = RE
-            .get_or_init(|| {
-                Regex::new(r#"(?m)^[ \t]*#\[\s*ignore(?:\s*=\s*"([^"]*)")?\s*\]"#).ok()
-            })
-            .as_ref()
-        else {
-            return Vec::new();
-        };
+        static RE: OnceLock<Regex> = OnceLock::new();
+        let re = RE.get_or_init(|| {
+            Regex::new(r#"(?m)^[ \t]*#\[\s*ignore(?:\s*=\s*"([^"]*)")?\s*\]"#)
+                .expect("invalid static regex: ignore attribute")
+        });
         let mut obs = Vec::new();
         let lines: Vec<&str> = content.lines().collect();
         for cap in re.captures_iter(content) {
@@ -200,13 +204,11 @@ pub fn scan_for_ignored_tests(filepath: &str, content: &str) -> Vec<Observation>
         return obs;
     }
 
-    static LOG_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(log_re) = LOG_RE
-        .get_or_init(|| Regex::new(r"test result:\s*ok\..*?\b([1-9][0-9]*)\s+ignored\b").ok())
-        .as_ref()
-    else {
-        return Vec::new();
-    };
+    static LOG_RE: OnceLock<Regex> = OnceLock::new();
+    let log_re = LOG_RE.get_or_init(|| {
+        Regex::new(r"test result:\s*ok\..*?\b([1-9][0-9]*)\s+ignored\b")
+            .expect("invalid static regex: ignored test summary")
+    });
     let mut obs = Vec::new();
     for (idx, line) in content.lines().enumerate() {
         if let Some(cap) = log_re.captures(line) {
@@ -241,6 +243,7 @@ pub fn evaluate(
         // assert_contains_structural: .contains(&EnumVariant) — acceptable, no diagnostic
         if (o.construct == "assert_contains_string" || o.construct == "assert_contains")
             && !config.test_is_structural_path(&o.file_path)
+            && !is_redacted_debug_witness_assert(&o.context)
         {
             diags.push(AntiLlmDiagnostic {
                 code: "ANTI-LLM-TEST-001".to_string(),

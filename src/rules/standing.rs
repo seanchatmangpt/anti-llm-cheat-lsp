@@ -1,4 +1,4 @@
-//! Claim-vs-standing-index enforcement (`ANTI-LLM-STANDING-000..009`).
+//! Claim-vs-standing-index enforcement (`ANTI-LLM-STANDING-000..010`).
 //!
 //! Markdown/doc claims captured by `parsers::markdown_claims` as
 //! `standing_claim` observations are checked against a `praxis-standing.v1`
@@ -7,7 +7,7 @@
 //! here, mirroring how `ocel_rules` consumes pre-computed observations rather
 //! than re-parsing evidence per rule.
 //!
-//! `config.standing` gates the index-backed rules (`000/002/003/004/005/006`):
+//! `config.standing` gates the index-backed rules (`000/002/003/004/005/006/010`):
 //! `None` (no `[standing]` table in `anti.toml`) means this repo has not opted
 //! into standing-index tracking. `001` (unscoped-claim) and `007..009`
 //! (non-canonical vocabulary, hardcoded `"ALIVE"` in chain builders, and
@@ -88,9 +88,19 @@ pub fn scan_for_standing_integrity(filepath: &str, content: &str) -> Vec<Observa
     let lines: Vec<&str> = content.lines().collect();
 
     // 1. Non-canonical standing vocabulary strings (ANTI-LLM-STANDING-007)
+    let has_partial_alive_context = content.contains("PARTIAL_ALIVE")
+        && !lines.iter().any(|l| {
+            let t = l.trim_start();
+            !t.starts_with('#')
+                && (t.contains("ALIVE_PHASE0")
+                    || t.contains("standing = \"ALIVE\"")
+                    || t.contains("verdict = \"ALIVE\"")
+                    || t.contains("status = \"ALIVE\""))
+        });
     for (idx, line) in lines.iter().enumerate() {
         for mat in non_canonical_standing_re().find_iter(line) {
             let term = mat.as_str();
+            let is_honest_missing_local = term == "MISSING_LOCAL" && has_partial_alive_context;
             obs.push(Observation {
                 file_path: filepath.to_string(),
                 start_byte: 0,
@@ -98,12 +108,20 @@ pub fn scan_for_standing_integrity(filepath: &str, content: &str) -> Vec<Observa
                 line: idx + 1,
                 column: 1,
                 kind: "standing_integrity".to_string(),
-                construct: "non_canonical_standing_vocab".to_string(),
+                construct: if is_honest_missing_local {
+                    "non_canonical_standing_vocab_nonblocking".to_string()
+                } else {
+                    "non_canonical_standing_vocab".to_string()
+                },
                 context: line.trim().chars().take(200).collect(),
-                message: format!(
-                    "Non-canonical standing vocabulary '{}' used. Canonical standing terms are: UNKNOWN, PARTIAL_ALIVE, ALIVE, BLOCKED, BUILD_BROKEN, UNSUPPORTED, REFUSED.",
-                    term
-                ),
+                message: if is_honest_missing_local {
+                    "Non-canonical standing vocabulary 'MISSING_LOCAL' used inside an honest PARTIAL_ALIVE standing context (non-blocking). Prefer canonical UNKNOWN / UNSUPPORTED / BLOCKED.".to_string()
+                } else {
+                    format!(
+                        "Non-canonical standing vocabulary '{}' used. Canonical standing terms are: UNKNOWN, PARTIAL_ALIVE, ALIVE, BLOCKED, BUILD_BROKEN, UNSUPPORTED, REFUSED.",
+                        term
+                    )
+                },
             });
         }
     }
@@ -351,24 +369,43 @@ pub fn evaluate(
             ));
         }
         Some(idx) => {
-            if let Ok(generated) = DateTime::parse_from_rfc3339(&idx.generated_at_utc) {
-                let age_secs = (Utc::now() - generated.with_timezone(&Utc)).num_seconds().max(0);
-                if age_secs > scfg.max_index_age_secs as i64 {
+            match DateTime::parse_from_rfc3339(&idx.generated_at_utc) {
+                Ok(generated) => {
+                    let age_secs = (Utc::now() - generated.with_timezone(&Utc)).num_seconds().max(0);
+                    if age_secs > scfg.max_index_age_secs as i64 {
+                        diags.push(mk_diag(
+                            "ANTI-LLM-STANDING-006",
+                            &scfg.index_path,
+                            1,
+                            1,
+                            format!(
+                                "Standing index '{}' (generated_at_utc={}) is {}s old — \
+                                 older than max_index_age_secs={}.",
+                                scfg.index_path, idx.generated_at_utc, age_secs, scfg.max_index_age_secs
+                            ),
+                            "StandingIndex(fresh) => StandingIndex(stale)".to_string(),
+                            "Regenerate the standing index (re-run the standing compiler) \
+                             before relying on it for claim verification."
+                                .to_string(),
+                            "Re-run the scan; generated_at_utc age is <= max_index_age_secs."
+                                .to_string(),
+                        ));
+                    }
+                }
+                Err(err) => {
                     diags.push(mk_diag(
                         "ANTI-LLM-STANDING-006",
                         &scfg.index_path,
                         1,
                         1,
                         format!(
-                            "Standing index '{}' (generated_at_utc={}) is {}s old — \
-                             older than max_index_age_secs={}.",
-                            scfg.index_path, idx.generated_at_utc, age_secs, scfg.max_index_age_secs
+                            "Standing index '{}' has corrupt/unparseable generated_at_utc='{}' ({}) — freshness is UNKNOWN.",
+                            scfg.index_path, idx.generated_at_utc, err
                         ),
-                        "StandingIndex(fresh) => StandingIndex(stale)".to_string(),
-                        "Regenerate the standing index (re-run the standing compiler) \
-                         before relying on it for claim verification."
+                        "CorruptGeneratedAtUtc => FreshStandingIndex".to_string(),
+                        "Write a valid RFC 3339 UTC timestamp to generated_at_utc (e.g. 2026-12-18T00:00:00Z)."
                             .to_string(),
-                        "Re-run the scan; generated_at_utc age is <= max_index_age_secs."
+                        "Re-run the scan; generated_at_utc parses as RFC 3339 and age_secs <= max_index_age_secs."
                             .to_string(),
                     ));
                 }
@@ -377,7 +414,7 @@ pub fn evaluate(
             let scope_errs = idx.validate();
             if !scope_errs.is_empty() {
                 diags.push(mk_diag(
-                    "ANTI-LLM-STANDING-000",
+                    "ANTI-LLM-STANDING-010",
                     &scfg.index_path,
                     1,
                     1,
@@ -566,6 +603,20 @@ fn standing_integrity_diags(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
                     "Replace non-canonical standing strings with the canonical vocabulary (UNKNOWN, PARTIAL_ALIVE, ALIVE, BLOCKED, BUILD_BROKEN, UNSUPPORTED, or typed REFUSED).".to_string(),
                     "Re-scan; no non-canonical standing vocabulary strings remain in receipts, docs, or code.".to_string(),
                 ));
+            }
+            "non_canonical_standing_vocab_nonblocking" => {
+                let mut d = mk_diag(
+                    "ANTI-LLM-STANDING-007",
+                    &o.file_path,
+                    o.line,
+                    o.column,
+                    o.message.clone(),
+                    "NonCanonicalStandingTerm => CanonicalStanding".to_string(),
+                    "Prefer canonical standing terms (UNKNOWN, UNSUPPORTED, BLOCKED) alongside PARTIAL_ALIVE.".to_string(),
+                    "Re-scan; standing vocabulary uses canonical terms.".to_string(),
+                );
+                d.blocking = false;
+                diags.push(d);
             }
             "hardcoded_alive_in_chain_builder" => {
                 diags.push(mk_diag(

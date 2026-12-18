@@ -210,7 +210,7 @@ fn scan_json_opt_str_silent_fallback(filepath: &str, lines: &[&str]) -> Vec<Obse
 
 /// Scan Stateright / protocol-model Rust files and `.rs.eex` templates for
 /// vocabulary-only `#[test]` functions that only assert constant-slice
-/// `.contains(&"...")` membership with no state-space exploration (`ANTI-LLM-STRANGE-010`),
+/// `.contains(&"...")` membership with no state-space exploration (`ANTI-LLM-STRANGE-022`),
 /// plus general Rust reliability smells (`ANTI-LLM-STRANGE-019`, `ANTI-LLM-STRANGE-020`).
 pub fn scan_for_rust_smells(filepath: &str, content: &str) -> Vec<Observation> {
     let mut obs = Vec::new();
@@ -389,10 +389,10 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
             });
         }
 
-        // STRANGE-009: #[cfg(test)] in a non-test file — law evasion by hiding code in test cfg
+        // STRANGE-021: #[cfg(test)] in a non-test file — law evasion by hiding code in test cfg
         if o.construct == "cfg_test_in_production" {
             diags.push(AntiLlmDiagnostic {
-                code: "ANTI-LLM-STRANGE-009".to_string(),
+                code: "ANTI-LLM-STRANGE-021".to_string(),
                 category: "strange-code".to_string(),
                 file_path: o.file_path.clone(),
                 line: o.line,
@@ -410,10 +410,10 @@ pub fn evaluate(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
                         .to_string(),
             });
         }
-        // STRANGE-010: Stateright / protocol-model #[test] checks only constant vocabulary
+        // STRANGE-022: Stateright / protocol-model #[test] checks only constant vocabulary
         if o.construct == "stateright_vocab_only_test" {
             diags.push(AntiLlmDiagnostic {
-                code: "ANTI-LLM-STRANGE-010".to_string(),
+                code: "ANTI-LLM-STRANGE-022".to_string(),
                 category: "strange-code".to_string(),
                 file_path: o.file_path.clone(),
                 line: o.line,
@@ -506,7 +506,7 @@ mod tests {
         assert_eq!(obs.len(), 1);
         assert_eq!(obs[0].construct, "stateright_vocab_only_test");
         let diags = evaluate(&obs);
-        assert_eq!(diags[0].code, "ANTI-LLM-STRANGE-010");
+        assert_eq!(diags[0].code, "ANTI-LLM-STRANGE-022");
         assert!(diags[0].blocking);
     }
 
