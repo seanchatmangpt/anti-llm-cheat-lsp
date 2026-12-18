@@ -1,4 +1,4 @@
-//! Claim-vs-standing-index enforcement (`ANTI-LLM-STANDING-000..006`).
+//! Claim-vs-standing-index enforcement (`ANTI-LLM-STANDING-000..009`).
 //!
 //! Markdown/doc claims captured by `parsers::markdown_claims` as
 //! `standing_claim` observations are checked against a `praxis-standing.v1`
@@ -7,27 +7,206 @@
 //! here, mirroring how `ocel_rules` consumes pre-computed observations rather
 //! than re-parsing evidence per rule.
 //!
-//! `config.standing` gates the whole subsystem: `None` (no `[standing]`
-//! table in `anti.toml`) means this repo has not opted into standing
-//! tracking, so `ANTI-LLM-STANDING-000/002/003/004/005/006` never fire —
-//! matching the "default off, opt in" convention every other optional
-//! section in `config.rs` already uses (`domain_terms`,
-//! `non_blocking_path_prefixes`, `structural_check_paths`). `001`
-//! (unscoped-claim) is the one exception: it is a purely textual check on
-//! the claim itself and does not need an index to evaluate, so it always
-//! runs.
+//! `config.standing` gates the index-backed rules (`000/002/003/004/005/006`):
+//! `None` (no `[standing]` table in `anti.toml`) means this repo has not opted
+//! into standing-index tracking. `001` (unscoped-claim) and `007..009`
+//! (non-canonical vocabulary, hardcoded `"ALIVE"` in chain builders, and
+//! incomplete `verify/1` checks) are purely textual/structural and always run.
 //!
 //! Path-based exemptions reuse `config.surface_is_non_blocking` (the
 //! mechanism `ANTI-LLM-SURFACE-001` already uses to downgrade historical/doc
 //! references to non-blocking) rather than inventing a parallel
 //! `[standing]`-scoped exemption list.
 
+use std::sync::OnceLock;
+
 use chrono::{DateTime, Utc};
+use regex::Regex;
 
 use crate::{
     config::AntiLlmConfig, diagnostics::AntiLlmDiagnostic, observations::Observation,
     parsers::standing_index::StandingIndex,
 };
+
+fn non_canonical_standing_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:ALIVE_PHASE0|IN-FORCE|PENDING LANE|MISSING_LOCAL)\b").unwrap()
+    })
+}
+
+fn def_build_sealed_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*defp?\s+(?:build_sealed|seal)\b").unwrap())
+}
+
+fn def_verify_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*def\s+verify\s*\(").unwrap())
+}
+
+fn def_any_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\s*defp?\s+[A-Za-z_][A-Za-z0-9_?!]*").unwrap())
+}
+
+fn hardcoded_alive_literal_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?:"ALIVE"|:ALIVE\b)"#).unwrap())
+}
+
+fn extract_elixir_fn_body<'a>(lines: &[&'a str], start_idx: usize) -> Vec<(usize, &'a str)> {
+    // Capture from the `def` line until the next top-level `def`/`defp`/`@doc`/`@spec`
+    // or closing module `end`, keeping (1-based line_num, line_text).
+    let def_indent = lines[start_idx].len() - lines[start_idx].trim_start().len();
+    let mut body = Vec::new();
+    body.push((start_idx + 1, lines[start_idx]));
+    for (idx, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if indent <= def_indent
+            && (def_any_re().is_match(line)
+                || trimmed.starts_with("@doc")
+                || trimmed.starts_with("@spec"))
+        {
+            break;
+        }
+        body.push((idx + 1, *line));
+        if indent == def_indent && trimmed == "end" {
+            break;
+        }
+    }
+    body
+}
+
+/// Scan receipts, docs, Elixir modules, and `.eex` templates for standing-law cheats:
+/// - `non_canonical_standing_vocab` (`ANTI-LLM-STANDING-007`)
+/// - `hardcoded_alive_in_chain_builder` (`ANTI-LLM-STANDING-008`)
+/// - `standing_chain_verify_incomplete` (`ANTI-LLM-STANDING-009`)
+pub fn scan_for_standing_integrity(filepath: &str, content: &str) -> Vec<Observation> {
+    let mut obs = Vec::new();
+    let lines: Vec<&str> = content.lines().collect();
+
+    // 1. Non-canonical standing vocabulary strings (ANTI-LLM-STANDING-007)
+    for (idx, line) in lines.iter().enumerate() {
+        for mat in non_canonical_standing_re().find_iter(line) {
+            let term = mat.as_str();
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: 0,
+                line: idx + 1,
+                column: 1,
+                kind: "standing_integrity".to_string(),
+                construct: "non_canonical_standing_vocab".to_string(),
+                context: line.trim().chars().take(200).collect(),
+                message: format!(
+                    "Non-canonical standing vocabulary '{}' used. Canonical standing terms are: UNKNOWN, PARTIAL_ALIVE, ALIVE, BLOCKED, BUILD_BROKEN, UNSUPPORTED, REFUSED.",
+                    term
+                ),
+            });
+        }
+    }
+
+    // 2 & 3. Elixir / `.eex` standing-chain integrity checks
+    let is_elixir_like = filepath.ends_with(".ex")
+        || filepath.ends_with(".exs")
+        || filepath.ends_with(".ex.eex")
+        || filepath.ends_with(".exs.eex");
+    if is_elixir_like {
+        let is_standing_chain = content.contains("pending_ref")
+            || content.contains("@standings")
+            || content.contains("parent_hash");
+
+        for (idx, line) in lines.iter().enumerate() {
+            // ANTI-LLM-STANDING-008: hardcoded "ALIVE" inside build_sealed / seal generator
+            if def_build_sealed_re().is_match(line) && is_standing_chain {
+                let fn_body = extract_elixir_fn_body(&lines, idx);
+                for (ln, bline) in fn_body {
+                    let trimmed = bline.trim_start();
+                    if trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if hardcoded_alive_literal_re().is_match(bline) {
+                        obs.push(Observation {
+                            file_path: filepath.to_string(),
+                            start_byte: 0,
+                            end_byte: 0,
+                            line: ln,
+                            column: 1,
+                            kind: "standing_integrity".to_string(),
+                            construct: "hardcoded_alive_in_chain_builder".to_string(),
+                            context: trimmed.chars().take(200).collect(),
+                            message: format!(
+                                "Hardcoded \"ALIVE\" standing inside standing-chain builder at line {} — outcomes must carry their observed standing, not a baked \"ALIVE\" claim.",
+                                ln
+                            ),
+                        });
+                    }
+                }
+            }
+
+            // ANTI-LLM-STANDING-009: verify/1 in standing chain skipping phase/standing/subject/unique-id checks
+            if def_verify_re().is_match(line) && is_standing_chain {
+                let fn_body = extract_elixir_fn_body(&lines, idx);
+                let body_text = fn_body
+                    .iter()
+                    .map(|(_, l)| *l)
+                    .filter(|l| !l.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                let checks_phase = body_text.contains("e.phase == @outcome")
+                    || body_text.contains("e.phase in ")
+                    || body_text.contains(".phase in @phases")
+                    || body_text.contains("phase_valid?");
+                let checks_standing = body_text.contains("e.standing in @standings")
+                    || body_text.contains(".standing in @standings")
+                    || body_text.contains("standing_valid?");
+                let checks_subject = body_text.contains(".subject")
+                    || body_text.contains("subject_matches?");
+                let checks_unique_id = body_text.contains(".id")
+                    && (body_text.contains("MapSet.member?")
+                        || body_text.contains("ids")
+                        || body_text.contains("seen_ids")
+                        || body_text.contains("uniq"));
+
+                let mut missing = Vec::new();
+                if !checks_phase {
+                    missing.push("phase");
+                }
+                if !checks_standing {
+                    missing.push("standing");
+                }
+                if !checks_subject {
+                    missing.push("subject");
+                }
+                if !checks_unique_id {
+                    missing.push("unique_id");
+                }
+
+                if !missing.is_empty() {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: 0,
+                        end_byte: 0,
+                        line: idx + 1,
+                        column: 1,
+                        kind: "standing_integrity".to_string(),
+                        construct: "standing_chain_verify_incomplete".to_string(),
+                        context: line.trim().chars().take(200).collect(),
+                        message: format!(
+                            "Standing chain verify/1 omits validation of: {}",
+                            missing.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    obs
+}
 
 /// Claim kinds gated by `ANTI-LLM-STANDING-001` (must carry an explicit scope).
 const READY_CLAIM_KINDS: &[&str] =
@@ -142,11 +321,12 @@ pub fn evaluate(
     config: &AntiLlmConfig,
     standing: Option<&StandingIndex>,
 ) -> Vec<AntiLlmDiagnostic> {
-    let mut diags = Vec::new();
+    let mut diags = standing_integrity_diags(obs);
 
     let Some(scfg) = &config.standing else {
-        // Not opted in: only the purely-textual 001 check below runs.
-        return unscoped_claim_diags(obs, config);
+        // Not opted in: only the purely-textual 001 and 007..009 checks run.
+        diags.extend(unscoped_claim_diags(obs, config));
+        return diags;
     };
 
     // ANTI-LLM-STANDING-000 / 006: properties of the index itself.
@@ -367,4 +547,182 @@ fn unscoped_claim_diags(obs: &[Observation], config: &AntiLlmConfig) -> Vec<Anti
         .filter(|o| READY_CLAIM_KINDS.contains(&o.construct.as_str()) && scope_of(o).is_none())
         .map(|o| unscoped_claim_diag(o, config, o.construct.as_str()))
         .collect()
+}
+
+/// Textual/structural standing-integrity checks (`ANTI-LLM-STANDING-007..009`).
+/// Always run regardless of whether `[standing]` index tracking is configured.
+fn standing_integrity_diags(obs: &[Observation]) -> Vec<AntiLlmDiagnostic> {
+    let mut diags = Vec::new();
+    for o in obs {
+        match o.construct.as_str() {
+            "non_canonical_standing_vocab" => {
+                diags.push(mk_diag(
+                    "ANTI-LLM-STANDING-007",
+                    &o.file_path,
+                    o.line,
+                    o.column,
+                    o.message.clone(),
+                    "NonCanonicalStandingTerm => CanonicalStanding".to_string(),
+                    "Replace non-canonical standing strings with the canonical vocabulary (UNKNOWN, PARTIAL_ALIVE, ALIVE, BLOCKED, BUILD_BROKEN, UNSUPPORTED, or typed REFUSED).".to_string(),
+                    "Re-scan; no non-canonical standing vocabulary strings remain in receipts, docs, or code.".to_string(),
+                ));
+            }
+            "hardcoded_alive_in_chain_builder" => {
+                diags.push(mk_diag(
+                    "ANTI-LLM-STANDING-008",
+                    &o.file_path,
+                    o.line,
+                    o.column,
+                    o.message.clone(),
+                    "HardcodedAliveInBuilder => ObservedStanding".to_string(),
+                    "Pass the observed per-event standing as data instead of hardcoding \"ALIVE\" inside build_sealed/seal.".to_string(),
+                    "Add a test proving a non-ALIVE outcome propagates unchanged through build_sealed.".to_string(),
+                ));
+            }
+            "standing_chain_verify_incomplete" => {
+                diags.push(mk_diag(
+                    "ANTI-LLM-STANDING-009",
+                    &o.file_path,
+                    o.line,
+                    o.column,
+                    o.message.clone(),
+                    "HashChainValidOnly => CompleteStandingChainValidity".to_string(),
+                    "Validate phase membership, standing membership in @standings, subject consistency, and unique entry IDs inside verify/1.".to_string(),
+                    "Add negative tests proving forged phase, standing, subject mismatch, and duplicate ID are rejected by verify/1.".to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    diags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_non_canonical_standing_terms() {
+        let receipt = "standing = \"ALIVE_PHASE0\"\nstatus = \"MISSING_LOCAL\"\n";
+        let doc = "> Standing: IN-FORCE\n| Lane | PENDING LANE |\n";
+        let d1 = evaluate(&scan_for_standing_integrity("receipts/wave.toml", receipt), &AntiLlmConfig::default(), None);
+        assert!(d1.iter().any(|d| d.code == "ANTI-LLM-STANDING-007" && d.message.contains("ALIVE_PHASE0")));
+        assert!(d1.iter().any(|d| d.code == "ANTI-LLM-STANDING-007" && d.message.contains("MISSING_LOCAL")));
+
+        let d2 = evaluate(&scan_for_standing_integrity("docs/PACKAGE-BOUNDARY.md", doc), &AntiLlmConfig::default(), None);
+        assert!(d2.iter().any(|d| d.code == "ANTI-LLM-STANDING-007" && d.message.contains("IN-FORCE")));
+        assert!(d2.iter().any(|d| d.code == "ANTI-LLM-STANDING-007" && d.message.contains("PENDING LANE")));
+    }
+
+    #[test]
+    fn allows_canonical_standing_vocabulary() {
+        let clean = "standing = \"PARTIAL_ALIVE\"\nfallback = \"UNKNOWN\"\nblocked = \"BLOCKED\"\nrefused = \"REFUSED\"\n";
+        let diags = evaluate(&scan_for_standing_integrity("receipts/clean.toml", clean), &AntiLlmConfig::default(), None);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    #[test]
+    fn detects_hardcoded_alive_in_build_sealed() {
+        let code = r#"defmodule Chain do
+  @standings ["ALIVE", "PARTIAL_ALIVE", "BLOCKED"]
+  def build_sealed(pairs, id, standing, subject) when is_list(pairs) do
+    if standing in @standings do
+      {rev, parent} =
+        Enum.reduce(pairs, {[], @genesis}, fn {eid, task}, {rev, parent} ->
+          p = entry(parent, "p:" <> eid, @pending, @neutral, subject, task, false, "")
+          o = entry(p.hash, "o:" <> eid, @outcome, "ALIVE", subject, task, false, p.hash)
+          {[o, p | rev], o.hash}
+        end)
+      {:ok, Enum.reverse(rev)}
+    end
+  end
+end
+"#;
+        let diags = evaluate(&scan_for_standing_integrity("priv/ggen/pack/templates/chain.ex.eex", code), &AntiLlmConfig::default(), None);
+        assert!(diags.iter().any(|d| d.code == "ANTI-LLM-STANDING-008"));
+    }
+
+    #[test]
+    fn allows_parameterized_standing_in_build_sealed() {
+        let code = r#"defmodule Chain do
+  @standings ["ALIVE", "PARTIAL_ALIVE", "BLOCKED"]
+  def build_sealed(triples, id, standing, subject) when is_list(triples) do
+    if standing in @standings do
+      {rev, parent} =
+        Enum.reduce(triples, {[], @genesis}, fn {eid, task, outcome_standing}, {rev, parent} ->
+          p = entry(parent, "p:" <> eid, @pending, @neutral, subject, task, false, "")
+          o = entry(p.hash, "o:" <> eid, @outcome, outcome_standing, subject, task, false, p.hash)
+          {[o, p | rev], o.hash}
+        end)
+      {:ok, Enum.reverse(rev)}
+    end
+  end
+end
+"#;
+        let diags = evaluate(&scan_for_standing_integrity("priv/ggen/pack/templates/chain.ex.eex", code), &AntiLlmConfig::default(), None);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
+
+    #[test]
+    fn detects_incomplete_verify_in_standing_chain() {
+        let code = r#"defmodule Chain do
+  @standings ["ALIVE", "BLOCKED"]
+  def verify(chain) do
+    {ok, _, _, _} =
+      Enum.reduce(chain, {true, @genesis, %{}, MapSet.new()}, fn e, {ok, prev, seen, used} ->
+        base = ok and e.parent_hash == prev and e.hash == digest(canonical(e))
+        {good, seen, used} =
+          cond do
+            e.phase == @pending ->
+              {e.standing == @neutral and e.pending_ref == "", Map.put(seen, e.hash, e), used}
+            e.seal ->
+              {e.pending_ref == "", seen, used}
+            true ->
+              p = Map.get(seen, e.pending_ref)
+              {p != nil and p.action == e.action, seen, MapSet.put(used, e.pending_ref)}
+          end
+        {base and good, e.hash, seen, used}
+      end)
+    ok
+  end
+end
+"#;
+        let diags = evaluate(&scan_for_standing_integrity("priv/ggen/pack/templates/chain.ex.eex", code), &AntiLlmConfig::default(), None);
+        let d = diags.iter().find(|d| d.code == "ANTI-LLM-STANDING-009").expect("expected STANDING-009");
+        assert!(d.message.contains("phase"));
+        assert!(d.message.contains("standing"));
+        assert!(d.message.contains("subject"));
+        assert!(d.message.contains("unique_id"));
+    }
+
+    #[test]
+    fn allows_complete_verify_in_standing_chain() {
+        let code = r#"defmodule Chain do
+  @standings ["ALIVE", "BLOCKED"]
+  def verify(chain) do
+    {ok, _, _, _, _} =
+      Enum.reduce(chain, {true, @genesis, %{}, MapSet.new(), MapSet.new()}, fn e, {ok, prev, seen, used, seen_ids} ->
+        id_ok = not MapSet.member?(seen_ids, e.id)
+        base = ok and id_ok and e.parent_hash == prev and e.hash == digest(canonical(e))
+        {good, seen, used} =
+          cond do
+            e.phase == @pending ->
+              {e.standing == @neutral and e.pending_ref == "", Map.put(seen, e.hash, e), used}
+            e.seal ->
+              {e.phase == @outcome and e.standing in @standings and e.pending_ref == "", seen, used}
+            e.phase == @outcome ->
+              p = Map.get(seen, e.pending_ref)
+              {p != nil and p.subject == e.subject and e.standing in @standings, seen, MapSet.put(used, e.pending_ref)}
+            true ->
+              {false, seen, used}
+          end
+        {base and good, e.hash, seen, used, MapSet.put(seen_ids, e.id)}
+      end)
+    ok
+  end
+end
+"#;
+        let diags = evaluate(&scan_for_standing_integrity("priv/ggen/pack/templates/chain.ex.eex", code), &AntiLlmConfig::default(), None);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+    }
 }

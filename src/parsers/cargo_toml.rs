@@ -110,5 +110,43 @@ pub fn parse_cargo_toml(filepath: &str, content: &str) -> Vec<Observation> {
         }
     }
 
+    // CRYPTO-001 / CRYPTO-002: Cargo.toml crypto feature safety checks
+    let has_zeroize_dep = content.lines().any(|l| {
+        let t = l.trim();
+        !t.starts_with('#') && (t.starts_with("zeroize =") || t.starts_with("zeroize."))
+    });
+    for (line_idx, line) in content.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        if has_zeroize_dep && t.starts_with("aes-gcm =") && !t.contains("\"zeroize\"") {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: 0,
+                line: line_idx + 1,
+                column: 1,
+                kind: "cargo_toml".to_string(),
+                construct: "aes_gcm_missing_zeroize_feature".to_string(),
+                context: t.to_string(),
+                message: "aes-gcm dependency is missing the \"zeroize\" feature while zeroize is declared".to_string(),
+            });
+        }
+        if t.starts_with("ml-dsa =") && !t.contains("\"alloc\"") {
+            obs.push(Observation {
+                file_path: filepath.to_string(),
+                start_byte: 0,
+                end_byte: 0,
+                line: line_idx + 1,
+                column: 1,
+                kind: "cargo_toml".to_string(),
+                construct: "ml_dsa_no_alloc".to_string(),
+                context: t.to_string(),
+                message: "ml-dsa declared without \"alloc\" feature".to_string(),
+            });
+        }
+    }
+
     obs
 }

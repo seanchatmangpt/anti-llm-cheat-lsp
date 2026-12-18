@@ -19,13 +19,18 @@ pub fn serve(stdio: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run a raw scan on the workspace directory
+/// Run a raw scan on the workspace directory (read-only unless `--write-ocel` is set).
 #[verb]
-pub fn scan(dir: String) -> Result<()> {
+pub fn scan(dir: String, write_ocel: bool) -> Result<()> {
     // Determine the target directory (defaulting to current directory if not provided)
     let target_dir = if dir.is_empty() { ".".to_string() } else { dir };
 
-    let _ = anti_llm_cheat_lsp::ocel::write_ocel_outputs(&target_dir);
+    if write_ocel {
+        if let Err(e) = anti_llm_cheat_lsp::ocel::write_ocel_outputs(&target_dir) {
+            eprintln!("error: failed to write OCEL outputs: {e}");
+            std::process::exit(1);
+        }
+    }
     let obs = anti_llm_cheat_lsp::engine::scan_directory(&target_dir);
     let config = anti_llm_cheat_lsp::config::AntiLlmConfig::load_from_dir(&target_dir);
     let mut diags = anti_llm_cheat_lsp::engine::evaluate_diagnostics_with_config(&obs, &config);

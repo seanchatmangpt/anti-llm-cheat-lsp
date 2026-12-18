@@ -230,8 +230,15 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
 
     // 3. Test-file checks
     let is_test_file = filepath.contains("tests/")
+        || filepath.starts_with("test/")
+        || filepath.contains("/test/")
+        || filepath.starts_with("bench/")
+        || filepath.contains("/bench/")
+        || filepath.starts_with("benches/")
+        || filepath.contains("/benches/")
         || filepath.ends_with("_test.rs")
-        || filepath.contains("/test/");
+        || filepath.ends_with("_test.exs")
+        || filepath.ends_with("_test.ex");
     if is_test_file {
         for (line_idx, line) in content.lines().enumerate() {
             let line_num = line_idx + 1;
@@ -260,13 +267,7 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
             // Proves absence of panic, not correctness of return value.
             // Heuristic: the assertion is on its own line and ends with .is_ok())
             // (single expression — no chained .unwrap(), .map(), etc.).
-            if trimmed.starts_with("assert!(")
-                && trimmed.contains(".is_ok())")
-                && !trimmed.contains(".unwrap()")
-                && !trimmed.contains(".map(")
-                && !trimmed.contains(".and_then(")
-                && !trimmed.contains("unwrap_or")
-            {
+            if test::is_bare_is_ok_assert(line) {
                 obs.push(Observation {
                     file_path: filepath.to_string(),
                     start_byte: 0,
@@ -380,9 +381,16 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
         obs.extend(rust_tree_sitter::parse_rust_ast(filepath, &content));
         if !is_rule_or_parser_src {
             obs.extend(hollow::scan_for_hollow(filepath, &content));
+            obs.extend(hollow::scan_for_silent_try_swallow(filepath, &content));
             obs.extend(placeholder::scan_for_fake_alignment(filepath, &content));
+            obs.extend(determinism::scan_counting_alloc_bench(filepath, &content));
+            obs.extend(receipts::scan_for_read_bounded_truncation(filepath, &content));
+            obs.extend(test::scan_for_ignored_tests(filepath, &content));
         }
         obs.extend(dead_alt::scan_for_dead_alt(filepath, &content));
+        if !is_rule_or_parser_src {
+            obs.extend(rust_smells::scan_for_rust_smells(filepath, &content));
+        }
 
         // STRANGE-008: println! in non-test production .rs code (debug output left in)
         // STRANGE-009: #[cfg(test)] wrapping production logic (law evasion)
@@ -454,6 +462,51 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
                 }
             }
         }
+        if !is_self_excluded && !is_rule_or_parser_src {
+            obs.extend(oracle::scan_rust_env_error_swallow(filepath, &content));
+            obs.extend(determinism::scan_bench_gate_failure_no_exit(
+                filepath, &content,
+            ));
+        }
+    } else if filename.ends_with(".ex") || filename.ends_with(".exs") {
+        if !is_rule_or_parser_src {
+            obs.extend(hollow::scan_for_hollow_elixir(filepath, &content));
+            obs.extend(oracle::scan_elixir_oracle(filepath, &content));
+            obs.extend(test::scan_for_vacuous_assert_true(filepath, &content));
+            if filepath.starts_with("bench/")
+                || filepath.contains("/bench/")
+                || filepath.starts_with("benches/")
+                || filepath.contains("/benches/")
+                || filename.contains("_bench.")
+            {
+                for (line_idx, line) in content.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let code = trimmed.split('#').next().unwrap_or(trimmed);
+                    if code.contains("min_us:")
+                        || code.contains("max_us:")
+                        || code.contains("min_us\" =>")
+                        || code.contains("max_us\" =>")
+                        || code.contains("Process.sleep")
+                    {
+                        obs.push(Observation {
+                            file_path: filepath.to_string(),
+                            start_byte: 0,
+                            end_byte: 0,
+                            line: line_idx + 1,
+                            column: 1,
+                            kind: "raw_text".to_string(),
+                            construct: code.to_string(),
+                            context: code.to_string(),
+                            message: "Elixir benchmark measurement or sleep pattern detected"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+        }
     } else if filename.ends_with(".md") {
         obs.extend(markdown_claims::parse_markdown_claims(filepath, &content));
     } else if filename.ends_with(".json") || filename.ends_with(".jsonl") {
@@ -461,6 +514,14 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
             obs.extend(json_rpc::parse_json_rpc_transcript(filepath, &content));
         } else if filepath.contains("receipts") {
             obs.extend(receipt_json::parse_receipt_json(filepath, &content));
+        } else if filename.ends_with(".json")
+            && (filepath.contains("ocel/reports") || filepath.contains("fitness_reports"))
+        {
+            obs.extend(fitness_report::parse_fitness_report(filepath, &content));
+        }
+    } else if filename.ends_with(".sh") || filename.ends_with(".bash") || filename.ends_with(".py") {
+        if !is_self_excluded && !is_rule_or_parser_src {
+            obs.extend(determinism::scan_ct_disasm_re_zero(filepath, &content));
         }
     } else if filename.ends_with(".ts")
         || filename.ends_with(".tsx")
@@ -479,14 +540,55 @@ pub fn scan_file(filepath: &str) -> Vec<Observation> {
     } else if filename.ends_with(".tera") {
         obs.extend(tera_template::parse_tera_template(filepath, &content));
         obs.extend(hollow::scan_for_hollow_tera(filepath, &content));
-    } else if filename.ends_with(".json")
-        && (filepath.contains("ocel/reports") || filepath.contains("fitness_reports"))
-    {
-        obs.extend(fitness_report::parse_fitness_report(filepath, &content));
     }
 
-    // hedge runs on all file types (catches hedge comments in any language)
-    obs.extend(hedge::scan_for_hedge(filepath, &content));
+    // hedge runs on all non-self/non-rule file types (catches hedge comments in any language)
+    if !is_self_excluded && !is_rule_or_parser_src {
+        obs.extend(hedge::scan_for_hedge(filepath, &content));
+        obs.extend(ggen::scan_for_ggen_hygiene(filepath, &content));
+        obs.extend(standing::scan_for_standing_integrity(filepath, &content));
+        obs.extend(receipts::scan_for_receipt_integrity(filepath, &content));
+        obs.extend(authority::scan_for_authority_bypasses(filepath, &content));
+        obs.extend(complexity::scan_for_complexity_smells(filepath, &content));
+        obs.extend(contract_rules::scan_for_contract_smells(filepath, &content));
+        if !filename.ends_with(".rs") {
+            obs.extend(dead_alt::scan_for_dead_alt(filepath, &content));
+        }
+        if filename.ends_with(".rs.eex") {
+            obs.extend(rust_smells::scan_for_rust_smells(filepath, &content));
+        }
+        if filename.ends_with(".md") || filename.ends_with(".txt") || filename.ends_with(".log") {
+            obs.extend(test::scan_for_ignored_tests(filepath, &content));
+        }
+        // Cross-file CRYPTO-002 trigger: capture <= 65536 WASM stack claims.
+        let lower_content = content.to_ascii_lowercase();
+        if lower_content.contains("65536")
+            && lower_content.contains("wasm")
+            && lower_content.contains("stack")
+        {
+            for (idx, line) in content.lines().enumerate() {
+                let ll = line.to_ascii_lowercase();
+                if ll.contains("65536") && ll.contains("wasm") && ll.contains("stack") {
+                    obs.push(Observation {
+                        file_path: filepath.to_string(),
+                        start_byte: 0,
+                        end_byte: line.len(),
+                        line: idx + 1,
+                        column: 1,
+                        kind: "raw_text".to_string(),
+                        construct: "wasm_64k_stack_claim".to_string(),
+                        context: line.trim().chars().take(120).collect(),
+                        message: "Claims <= 65536 byte WASM stack bound".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    if filename.ends_with(".toml") {
+        obs.extend(determinism::scan_toml_duplicate_keys(filepath, &content));
+    }
 
     // VERSION-004 / VERSION-005: CalVer range and placeholder scan — runs on
     // all text files (Cargo.toml, .rs, .md, .json, etc.) because LLM-generated
@@ -595,6 +697,8 @@ pub fn scan_directory_with_config(dirpath: &str, config: &AntiLlmConfig) -> Vec<
     obs.extend(contract::detect_contract_schism(&obs.clone()));
     // REFGRAPH-001: bounded transitive failset over the reference closure
     obs.extend(refgraph::detect_transitive_failset(&obs.clone()));
+    // CRYPTO-002: cross-file ml-dsa no-alloc + <= 65536 WASM stack claim
+    obs.extend(determinism::detect_ml_dsa_stack_bomb(&obs.clone()));
 
     obs
 }
