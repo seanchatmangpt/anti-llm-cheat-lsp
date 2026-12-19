@@ -1,18 +1,13 @@
 //! Native Elixir lexer, recursive-descent AST parser, and anti-cheat checks.
 
-pub mod checks_backpressure;
-pub mod checks_contract;
-pub mod checks_durability;
-pub mod checks_hollow;
-pub mod checks_oracle;
-pub mod checks_otp;
-pub mod checks_secrets;
-pub mod checks_test_otp;
-pub mod checks_wait;
+pub mod checks_core;
+pub mod checks_runtime;
 pub mod lexer;
 pub mod parser;
 pub mod types;
 
+pub use checks_core::*;
+pub use checks_runtime::*;
 pub use types::*;
 
 use crate::observations::Observation;
