@@ -1,14 +1,10 @@
 //! Native Elixir lexer, recursive-descent AST parser, and anti-cheat checks.
 
-pub mod checks_core;
-pub mod checks_runtime;
-pub mod lexer;
-pub mod parser;
-pub mod types;
+pub mod checks;
+pub mod frontend;
 
-pub use checks_core::*;
-pub use checks_runtime::*;
-pub use types::*;
+pub use checks::*;
+pub use frontend::*;
 
 use crate::observations::Observation;
 
