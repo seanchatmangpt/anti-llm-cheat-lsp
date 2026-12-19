@@ -4,7 +4,7 @@
 //! lexer and parser, they are immune to comments, string-only prose, `@doc`, and
 //! `@moduledoc` attributes.
 
-use super::{Call, Clause, ElixirAst, FuncDef, Span};
+use super::{lexer, Call, Clause, ElixirAst, FuncDef, Span, Token, TokenKind};
 use crate::observations::Observation;
 
 const KIND: &str = "elixir_ast";
@@ -83,7 +83,7 @@ fn check_term_to_binary_nondet(ast: &ElixirAst, call: &Call, obs: &mut Vec<Obser
     let is_deterministic = call
         .args_raw
         .iter()
-        .any(|arg| arg.contains(":deterministic") || contains_deterministic_true(arg));
+        .any(|arg| contains_deterministic_true(arg));
 
     if !is_deterministic {
         let context = format_call(call);
@@ -102,14 +102,14 @@ fn check_roundtrip_funcs(ast: &ElixirAst, funcs: &[&FuncDef], obs: &mut Vec<Obse
         if func.name != "verify_roundtrip" {
             continue;
         }
-        let body = &func.body_text;
-        let checks_states_or_goals = body.contains("states") || body.contains("goals");
-        if checks_states_or_goals && !body.contains("transitions") {
+        let checks_states_or_goals = tokens_reference_symbol(&func.body_tokens, "states")
+            || tokens_reference_symbol(&func.body_tokens, "goals");
+        if checks_states_or_goals && !tokens_reference_symbol(&func.body_tokens, "transitions") {
             obs.push(make_obs(
                 ast,
                 func.span,
                 "elixir_ast_roundtrip_missing_transitions",
-                &format!("def verify_roundtrip: {}", body.trim()),
+                &format!("def verify_roundtrip: {}", func.body_text.trim()),
                 "verify_roundtrip references states or goals but never verifies transitions",
             ));
         }
@@ -121,12 +121,13 @@ fn check_unsorted_mapset_to_list(ast: &ElixirAst, funcs: &[&FuncDef], obs: &mut 
         if !is_canonical_func_name(&func.name) {
             continue;
         }
-        let has_sort = func.body_text.contains("Enum.sort")
-            || func.body_text.contains("sort(")
-            || func
-                .calls
-                .iter()
-                .any(|c| c.receiver.as_deref() == Some("Enum") && c.name == "sort");
+        let has_sort = tokens_have_sort(&func.body_tokens)
+            || func.calls.iter().any(|c| {
+                matches!(
+                    (c.receiver.as_deref(), c.name.as_str()),
+                    (Some("Enum"), "sort" | "sort_by") | (None, "sort")
+                )
+            });
         if has_sort {
             continue;
         }
@@ -171,7 +172,8 @@ fn check_loud_skip_ok(
     obs: &mut Vec<Observation>,
 ) {
     for clause in clauses {
-        if is_loud_skip_ok(&clause.body_text) {
+        let (clause_tokens, _) = lexer::tokenize(&clause.body_text);
+        if is_loud_skip_ok_tokens(&clause_tokens) {
             let context = format!("{} -> {}", clause.pattern.trim(), clause.body_text.trim());
             obs.push(make_obs(
                 ast,
@@ -184,19 +186,20 @@ fn check_loud_skip_ok(
     }
 
     for func in funcs {
-        if !is_loud_skip_ok(&func.body_text) {
+        if !is_loud_skip_ok_tokens(&func.body_tokens) {
             continue;
         }
+        let func_kinds = significant_kinds(&func.body_tokens);
         let covered_by_clause = func
             .rescues
             .iter()
             .chain(func.catches.iter())
             .chain(func.else_clauses.iter())
             .any(|c| {
-                let trimmed = c.body_text.trim();
-                !trimmed.is_empty()
-                    && is_loud_skip_ok(&c.body_text)
-                    && func.body_text.contains(trimmed)
+                let (clause_tokens, _) = lexer::tokenize(&c.body_text);
+                let clause_kinds = significant_kinds(&clause_tokens);
+                is_loud_skip_ok_tokens(&clause_tokens)
+                    && token_kinds_contains_slice(&func_kinds, &clause_kinds)
             });
         if covered_by_clause {
             continue;
@@ -239,85 +242,329 @@ fn is_canonical_func_name(name: &str) -> bool {
 }
 
 fn contains_minus_one(arg: &str) -> bool {
-    for (idx, _) in arg.match_indices('-') {
-        let rest = &arg[idx + 1..];
-        let trimmed = rest.trim_start_matches([' ', '\t']);
-        if let Some(after_one) = trimmed.strip_prefix('1') {
-            let next = after_one.chars().next();
-            if !matches!(next, Some('0'..='9' | '_' | '.')) {
-                return true;
-            }
-        }
-    }
-    false
+    let (tokens, _) = lexer::tokenize(arg);
+    let kinds = significant_kinds(&tokens);
+    kinds
+        .windows(2)
+        .any(|w| matches!(w, [TokenKind::Op(op), TokenKind::IntLit(n)] if op == "-" && n == "1"))
 }
 
 fn contains_deterministic_true(arg: &str) -> bool {
-    arg.contains("deterministic: true") || arg.contains("deterministic:true")
+    let (tokens, _) = lexer::tokenize(arg);
+    let kinds = significant_kinds(&tokens);
+    if kinds
+        .iter()
+        .any(|k| matches!(k, TokenKind::Atom(a) if a == "deterministic"))
+    {
+        return true;
+    }
+    kinds.windows(2).any(|w| {
+        matches!(
+            w,
+            [TokenKind::KwKey(k), TokenKind::Keyword(v)] if k == "deterministic" && v == "true"
+        )
+    })
 }
 
-fn is_loud_skip_ok(body: &str) -> bool {
-    if !body.contains("LOUD_SKIP") || has_loud_exit(body) {
-        return false;
-    }
-    // Check arrow-delimited case/cond clauses so a sibling branch returning
-    // `{:ok, ...}` does not trigger a false positive on `:skip -> {:error, :skipped}`.
-    let chunks: Vec<&str> = body.split("->").collect();
-    if chunks.len() > 1 {
-        let last_idx = chunks.len() - 1;
-        for (idx, chunk) in chunks.iter().enumerate().skip(1) {
-            let effective = if idx < last_idx {
-                let lines: Vec<&str> = chunk.lines().collect();
-                if lines.len() > 1 {
-                    lines[..lines.len() - 1].join("\n")
-                } else {
-                    (*chunk).to_string()
+fn tokens_reference_symbol(tokens: &[Token], name: &str) -> bool {
+    tokens.iter().any(|tok| match &tok.kind {
+        TokenKind::Ident(s) | TokenKind::Atom(s) | TokenKind::KwKey(s) => s == name,
+        _ => false,
+    })
+}
+
+fn tokens_have_sort(tokens: &[Token]) -> bool {
+    let kinds = significant_kinds(tokens);
+    for (i, kind) in kinds.iter().enumerate() {
+        if let TokenKind::Ident(name) = kind {
+            if name == "sort" || name == "sort_by" {
+                let is_enum_member = i >= 2
+                    && matches!(
+                        (kinds[i - 2], kinds[i - 1]),
+                        (TokenKind::Alias(m), TokenKind::Op(op)) if m == "Enum" && op == "."
+                    );
+                if is_enum_member {
+                    return true;
                 }
-            } else {
-                (*chunk).to_string()
-            };
-            if effective.contains("LOUD_SKIP")
-                && has_ok_atom(&effective)
-                && !has_loud_exit(&effective)
-            {
-                return true;
+                let prev_is_def = i > 0
+                    && matches!(
+                        kinds[i - 1],
+                        TokenKind::Keyword(k) if matches!(k.as_str(), "def" | "defp" | "defmacro" | "defmacrop")
+                    );
+                let next_is_lparen = matches!(kinds.get(i + 1), Some(TokenKind::LParen));
+                if name == "sort" && !prev_is_def && next_is_lparen {
+                    return true;
+                }
             }
         }
-        return false;
-    }
-    has_ok_atom(body)
-}
-
-fn has_ok_atom(body: &str) -> bool {
-    for (idx, _) in body.match_indices(":ok") {
-        let prev = body[..idx].chars().next_back();
-        if matches!(prev, Some(':' | '_' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
-            continue;
-        }
-        let next = body[idx + 3..].chars().next();
-        if !matches!(next, Some('_' | '?' | '!' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
-            return true;
-        }
     }
     false
 }
 
-fn has_loud_exit(body: &str) -> bool {
-    body.contains("System.halt") || contains_word(body, "raise")
+fn significant_kinds(tokens: &[Token]) -> Vec<&TokenKind> {
+    tokens
+        .iter()
+        .map(|t| &t.kind)
+        .filter(|k| !matches!(k, TokenKind::Newline | TokenKind::Eof))
+        .collect()
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
-    for (idx, _) in haystack.match_indices(word) {
-        let prev = haystack[..idx].chars().next_back();
-        if matches!(prev, Some('_' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
-            continue;
-        }
-        let next = haystack[idx + word.len()..].chars().next();
-        if !matches!(next, Some('_' | '?' | '!' | 'a'..='z' | 'A'..='Z' | '0'..='9')) {
+fn token_kinds_contains_slice(haystack: &[&TokenKind], needle: &[&TokenKind]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn prev_is_dot(tokens: &[Token], idx: usize) -> bool {
+    tokens[..idx]
+        .iter()
+        .rev()
+        .find(|t| !matches!(t.kind, TokenKind::Newline))
+        .is_some_and(|t| matches!(&t.kind, TokenKind::Op(op) if op == "."))
+}
+
+fn is_block_kw(tokens: &[Token], idx: usize, kw: &str) -> bool {
+    matches!(&tokens[idx].kind, TokenKind::Keyword(k) if k == kw) && !prev_is_dot(tokens, idx)
+}
+
+fn is_loud_skip_ok_tokens(tokens: &[Token]) -> bool {
+    loud_skip_ok_in_slice(tokens, false)
+}
+
+fn loud_skip_ok_in_slice(tokens: &[Token], inherited_loud_skip: bool) -> bool {
+    // 1. Split top-level `rescue`/`catch`/`after`/`else` sections (handles both
+    //    `def ... do ... rescue ... end` bodies and `if`/`try` interiors).
+    let sections = split_top_level_sections(tokens);
+    if sections.len() > 1 {
+        return sections
+            .into_iter()
+            .any(|sec| loud_skip_ok_in_slice(sec, inherited_loud_skip));
+    }
+
+    // 2. Split top-level `->` clauses (handles `case`/`cond`/`with`/`receive`/`fn`
+    //    arms without letting a sibling branch's `{:ok, ...}` pollute `:skip`).
+    let arms = split_arrow_clause_bodies(tokens);
+    if !arms.is_empty() {
+        return arms
+            .into_iter()
+            .any(|arm_body| loud_skip_ok_in_slice(arm_body, inherited_loud_skip));
+    }
+
+    // 3. Separate straight-line tokens from nested `do..end` / `fn..end` blocks.
+    let (direct, blocks) = extract_direct_and_blocks(tokens);
+    let direct_loud_skip = direct.iter().any(|k| is_loud_skip_token(k));
+    let direct_ok = direct.iter().any(|k| is_ok_atom_token(k));
+    let direct_loud_exit = has_loud_exit_kinds(&direct);
+
+    if !direct_loud_exit && (inherited_loud_skip || direct_loud_skip) && direct_ok {
+        return true;
+    }
+
+    let propagate_skip = (inherited_loud_skip || direct_loud_skip) && !direct_loud_exit;
+    for (is_fn, inner) in blocks {
+        let child_inherited = if is_fn { false } else { propagate_skip };
+        if loud_skip_ok_in_slice(inner, child_inherited) {
             return true;
         }
     }
+
     false
+}
+
+fn split_top_level_sections(tokens: &[Token]) -> Vec<&[Token]> {
+    let mut sections = Vec::new();
+    let mut block_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut start = 0;
+
+    for (i, tok) in tokens.iter().enumerate() {
+        match &tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => paren_depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::Keyword(k) if !prev_is_dot(tokens, i) => match k.as_str() {
+                "do" | "fn" => block_depth += 1,
+                "end" => block_depth = block_depth.saturating_sub(1),
+                "rescue" | "catch" | "after" | "else"
+                    if block_depth == 0 && paren_depth == 0 =>
+                {
+                    sections.push(&tokens[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if !sections.is_empty() {
+        sections.push(&tokens[start..]);
+    }
+    sections
+}
+
+fn top_level_arrow_positions(tokens: &[Token]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut block_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+
+    for (i, tok) in tokens.iter().enumerate() {
+        match &tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => paren_depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::Keyword(k) if !prev_is_dot(tokens, i) => match k.as_str() {
+                "do" | "fn" => block_depth += 1,
+                "end" => block_depth = block_depth.saturating_sub(1),
+                _ => {}
+            },
+            TokenKind::Op(op) if op == "->" && block_depth == 0 && paren_depth == 0 => {
+                positions.push(i);
+            }
+            _ => {}
+        }
+    }
+
+    positions
+}
+
+fn split_arrow_clause_bodies(tokens: &[Token]) -> Vec<&[Token]> {
+    let arrows = top_level_arrow_positions(tokens);
+    if arrows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut bodies = Vec::with_capacity(arrows.len());
+    for idx in 0..arrows.len() {
+        let start = arrows[idx] + 1;
+        let end = if idx + 1 < arrows.len() {
+            arrows[idx + 1]
+        } else {
+            tokens.len()
+        };
+        let slice = &tokens[start..end];
+        if idx + 1 < arrows.len() {
+            bodies.push(strip_trailing_clause_pattern(slice));
+        } else {
+            bodies.push(slice);
+        }
+    }
+    bodies
+}
+
+fn strip_trailing_clause_pattern(slice: &[Token]) -> &[Token] {
+    let mut end = slice.len();
+    while end > 0
+        && matches!(
+            slice[end - 1].kind,
+            TokenKind::Newline | TokenKind::Semi | TokenKind::Eof
+        )
+    {
+        end -= 1;
+    }
+    let trimmed = &slice[..end];
+
+    let mut block_depth: usize = 0;
+    let mut paren_depth: usize = 0;
+    let mut last_sep = None;
+
+    for (i, tok) in trimmed.iter().enumerate() {
+        match &tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => paren_depth += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            TokenKind::Keyword(k) if !prev_is_dot(trimmed, i) => match k.as_str() {
+                "do" | "fn" => block_depth += 1,
+                "end" => block_depth = block_depth.saturating_sub(1),
+                _ => {}
+            },
+            TokenKind::Newline | TokenKind::Semi if block_depth == 0 && paren_depth == 0 => {
+                last_sep = Some(i);
+            }
+            _ => {}
+        }
+    }
+
+    match last_sep {
+        Some(sep_idx) => &trimmed[..sep_idx],
+        None => &[],
+    }
+}
+
+fn extract_direct_and_blocks(tokens: &[Token]) -> (Vec<&TokenKind>, Vec<(bool, &[Token])>) {
+    let mut direct = Vec::new();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let is_do = is_block_kw(tokens, i, "do");
+        let is_fn = is_block_kw(tokens, i, "fn");
+        if is_do || is_fn {
+            let mut depth: usize = 1;
+            let inner_start = i + 1;
+            let mut j = inner_start;
+            while j < tokens.len() {
+                if is_block_kw(tokens, j, "do") || is_block_kw(tokens, j, "fn") {
+                    depth += 1;
+                } else if is_block_kw(tokens, j, "end") {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let inner_end = j.min(tokens.len());
+            blocks.push((is_fn, &tokens[inner_start..inner_end]));
+            i = if j < tokens.len() { j + 1 } else { j };
+        } else {
+            if !matches!(tokens[i].kind, TokenKind::Newline | TokenKind::Eof) {
+                direct.push(&tokens[i].kind);
+            }
+            i += 1;
+        }
+    }
+
+    (direct, blocks)
+}
+
+fn is_loud_skip_token(kind: &TokenKind) -> bool {
+    match kind {
+        TokenKind::StringLit(s)
+        | TokenKind::CharlistLit(s)
+        | TokenKind::Sigil { content: s, .. } => s.contains("LOUD_SKIP"),
+        TokenKind::Atom(s) | TokenKind::Alias(s) => s == "LOUD_SKIP",
+        _ => false,
+    }
+}
+
+fn is_ok_atom_token(kind: &TokenKind) -> bool {
+    matches!(kind, TokenKind::Atom(a) if a == "ok")
+}
+
+fn has_loud_exit_kinds(kinds: &[&TokenKind]) -> bool {
+    for (i, kind) in kinds.iter().enumerate() {
+        let prev_dot = i > 0 && matches!(kinds[i - 1], TokenKind::Op(op) if op == ".");
+        if !prev_dot
+            && matches!(
+                kind,
+                TokenKind::Ident(s) | TokenKind::Keyword(s) if s == "raise"
+            )
+        {
+            return true;
+        }
+    }
+    kinds.windows(3).any(|w| {
+        matches!(
+            w,
+            [
+                TokenKind::Alias(mod_name),
+                TokenKind::Op(op),
+                TokenKind::Ident(func_name),
+            ] if mod_name == "System" && op == "." && func_name == "halt"
+        )
+    })
 }
 
 fn format_call(call: &Call) -> String {
@@ -373,13 +620,14 @@ mod tests {
     }
 
     fn func(name: &str, body_text: &str, calls: Vec<Call>, line: usize) -> FuncDef {
+        let (body_tokens, _) = lexer::tokenize(body_text);
         FuncDef {
             kind: "def".to_string(),
             name: name.to_string(),
             arity: 0,
             args_raw: Vec::new(),
             guard_raw: None,
-            body_tokens: Vec::new(),
+            body_tokens,
             body_text: body_text.to_string(),
             calls,
             rescues: Vec::new(),
@@ -446,6 +694,12 @@ mod tests {
             .push(call(Some("Enum"), "at", &["items", "idx", "-1"], 6));
         ast.top_level_calls
             .push(call(Some("Enum"), "at", &["items", "n - 10"], 7));
+        ast.top_level_calls
+            .push(call(Some("Enum"), "at", &["items", "\"-1\""], 8));
+        ast.top_level_calls
+            .push(call(Some("Enum"), "at", &["items", "a -- 1"], 9));
+        ast.top_level_calls
+            .push(call(Some("Enum"), "at", &["items", "n - 1.0"], 10));
 
         let obs = check_oracle(&ast);
         let lines: Vec<usize> = obs
@@ -471,11 +725,32 @@ mod tests {
             Vec::new(),
             2,
         ));
+        ast.top_level_funcs.push(func(
+            "verify_roundtrip",
+            "IO.puts(\"transitions\"); assert a.states == b.states and a.goals == b.goals",
+            Vec::new(),
+            3,
+        ));
+        ast.top_level_funcs.push(func(
+            "verify_roundtrip",
+            "assert a.all_states == b.all_states",
+            Vec::new(),
+            4,
+        ));
+        ast.top_level_funcs.push(func(
+            "verify_roundtrip",
+            "assert Map.get(a, :states) == Map.get(b, :states) and Map.get(a, :transitions) == Map.get(b, :transitions)",
+            Vec::new(),
+            5,
+        ));
 
         let obs = check_oracle(&ast);
-        assert_eq!(obs.len(), 1);
-        assert_eq!(obs[0].construct, "elixir_ast_roundtrip_missing_transitions");
-        assert_eq!(obs[0].line, 1);
+        let lines: Vec<usize> = obs
+            .iter()
+            .filter(|o| o.construct == "elixir_ast_roundtrip_missing_transitions")
+            .map(|o| o.line)
+            .collect();
+        assert_eq!(lines, vec![1, 3]);
     }
 
     #[test]
@@ -535,11 +810,32 @@ mod tests {
             vec![call(Some("MapSet"), "to_list", &["set"], 8)],
             7,
         ));
+        ast.top_level_funcs.push(func(
+            "canonical_with_string_sort",
+            "IO.puts(\"Enum.sort\"); MapSet.to_list(set)",
+            vec![call(Some("MapSet"), "to_list", &["set"], 10)],
+            9,
+        ));
+        ast.top_level_funcs.push(func(
+            "hash_unsorted_helper",
+            "unsort(MapSet.to_list(set))",
+            vec![call(Some("MapSet"), "to_list", &["set"], 12)],
+            11,
+        ));
+        ast.top_level_funcs.push(func(
+            "digest_sorted_by",
+            "set |> MapSet.to_list() |> Enum.sort_by(& &1)",
+            vec![call(Some("MapSet"), "to_list", &["set"], 14)],
+            13,
+        ));
 
         let obs = check_oracle(&ast);
-        assert_eq!(obs.len(), 1);
-        assert_eq!(obs[0].construct, "elixir_ast_unsorted_mapset_to_list");
-        assert_eq!(obs[0].line, 2);
+        let lines: Vec<usize> = obs
+            .iter()
+            .filter(|o| o.construct == "elixir_ast_unsorted_mapset_to_list")
+            .map(|o| o.line)
+            .collect();
+        assert_eq!(lines, vec![2, 10, 12]);
     }
 
     #[test]
@@ -571,6 +867,24 @@ mod tests {
             &["term", "[deterministic: false]"],
             5,
         ));
+        ast.top_level_calls.push(call(
+            Some(":erlang"),
+            "term_to_binary",
+            &["term", "[\":deterministic\"]"],
+            6,
+        ));
+        ast.top_level_calls.push(call(
+            Some(":erlang"),
+            "term_to_binary",
+            &["term", "[\"deterministic: true\"]"],
+            7,
+        ));
+        ast.top_level_calls.push(call(
+            Some(":erlang"),
+            "term_to_binary",
+            &["term", "[:deterministic_mode]"],
+            8,
+        ));
 
         let obs = check_oracle(&ast);
         let lines: Vec<usize> = obs
@@ -578,7 +892,7 @@ mod tests {
             .filter(|o| o.construct == "elixir_ast_term_to_binary_nondet")
             .map(|o| o.line)
             .collect();
-        assert_eq!(lines, vec![1, 2, 5]);
+        assert_eq!(lines, vec![1, 2, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -619,6 +933,84 @@ mod tests {
             Vec::new(),
             6,
         ));
+        ast.top_level_funcs.push(func(
+            "run_case_clean",
+            "case mode do\n  :skip ->\n    IO.puts(\"LOUD_SKIP\")\n    {:error, :skipped}\n  :run ->\n    {:ok, :ran}\nend",
+            Vec::new(),
+            7,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_case_mutant",
+            "case mode do\n  :skip ->\n    IO.puts(\"LOUD_SKIP\")\n    :ok\n  :run ->\n    {:ok, :ran}\nend",
+            Vec::new(),
+            8,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_case_semi_clean",
+            "case mode do :skip -> IO.puts(\"LOUD_SKIP\"); {:error, :skipped}; :run -> {:ok, :ran} end",
+            Vec::new(),
+            9,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_case_semi_mutant",
+            "case mode do :skip -> IO.puts(\"LOUD_SKIP\"); :ok; :run -> {:ok, :ran} end",
+            Vec::new(),
+            10,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_if_else_mutant",
+            "if ready? do run_gate() else Logger.warning(\"LOUD_SKIP\"); :ok end",
+            Vec::new(),
+            11,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_if_else_clean",
+            "if ready? do {:ok, :ran} else Logger.warning(\"LOUD_SKIP\"); {:error, :skipped} end",
+            Vec::new(),
+            12,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_string_raise_mutant",
+            "Logger.warning(\"LOUD_SKIP raise now\"); :ok",
+            Vec::new(),
+            13,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_string_halt_mutant",
+            "Logger.warning(\"LOUD_SKIP System.halt(1)\"); :ok",
+            Vec::new(),
+            14,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_string_ok_clean",
+            "Logger.warning(\"LOUD_SKIP :ok\")",
+            Vec::new(),
+            15,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_inherited_if_mutant",
+            "Logger.warning(\"LOUD_SKIP\")\nif force? do\n  :ok\nelse\n  {:error, :skipped}\nend",
+            Vec::new(),
+            16,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_fn_closure_clean",
+            "Logger.warning(\"LOUD_SKIP\")\nEnum.map(xs, fn x -> {:ok, x} end)\n{:error, :skipped}",
+            Vec::new(),
+            17,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_rescue_separate_clean",
+            "Logger.warning(\"LOUD_SKIP\")\n{:error, :skipped}\nrescue\n  _ -> :ok",
+            Vec::new(),
+            18,
+        ));
+        ast.top_level_funcs.push(func(
+            "run_try_raise_clean",
+            "try do\n  IO.puts(\"LOUD_SKIP\")\n  raise \"fail\"\nrescue\n  _ -> :ok\nend",
+            Vec::new(),
+            19,
+        ));
 
         let obs = check_oracle(&ast);
         let lines: Vec<usize> = obs
@@ -626,6 +1018,40 @@ mod tests {
             .filter(|o| o.construct == "elixir_ast_loud_skip_ok")
             .map(|o| o.line)
             .collect();
-        assert_eq!(lines, vec![2, 3]);
+        assert_eq!(lines, vec![2, 3, 8, 10, 11, 13, 14, 16]);
+    }
+
+    #[test]
+    fn loud_skip_and_roundtrip_via_full_parser() {
+        let src = r#"defmodule Demo.OracleTokens do
+  def run_case_clean(mode) do
+    case mode do
+      :skip ->
+        IO.puts("LOUD_SKIP omitted")
+        {:error, :skipped}
+      :run ->
+        {:ok, :ran}
+    end
+  end
+
+  def run_if_mutant(ready?) do
+    if ready? do
+      run_gate()
+    else
+      Logger.warning("LOUD_SKIP")
+      :ok
+    end
+  end
+end
+"#;
+        let ast = crate::parsers::elixir_ast::parse_elixir_source("lib/demo.ex", src);
+        let obs = check_oracle(&ast);
+        let loud_skips: Vec<&str> = obs
+            .iter()
+            .filter(|o| o.construct == "elixir_ast_loud_skip_ok")
+            .map(|o| o.context.as_str())
+            .collect();
+        assert_eq!(loud_skips.len(), 1, "got: {loud_skips:?}");
+        assert!(loud_skips[0].starts_with("def run_if_mutant:"));
     }
 }

@@ -38,6 +38,26 @@ fn rule_spec(kind: &str, construct: &str) -> Option<RuleSpec> {
             | "elixir_ast_unbounded_wait"
             | "elixir_ast_receive_without_after"
             | "elixir_ast_ets_public_leak"
+            | "elixir_ast_secret_log"
+            | "elixir_ast_unbounded_inspect"
+            | "elixir_ast_http_err_leak"
+            | "elixir_ast_unsynced_rename"
+            | "elixir_ast_dir_open_missing_directory_flag"
+            | "elixir_ast_swallowed_file_sync"
+            | "elixir_ast_crc_skip"
+            | "elixir_ast_infinity_call_timeout"
+            | "elixir_ast_global_trans_infinity"
+            | "elixir_ast_unbounded_system_cmd"
+            | "elixir_ast_gen_tcp_accept_unbounded"
+            | "elixir_ast_cast_sync_file_io"
+            | "elixir_ast_uncapped_task_start"
+            | "elixir_ast_ets_list_prepend_rmw"
+            | "elixir_ast_infinity_retention_default"
+            | "elixir_ast_genserver_missing_handle_info_catchall"
+            | "elixir_ast_start_link_resource_open"
+            | "elixir_ast_trap_exit_wildcard"
+            | "elixir_ast_unlinked_agent_start"
+            | "elixir_ast_discarded_process_monitor"
     ) {
         kind
     } else {
@@ -234,6 +254,186 @@ fn rule_spec(kind: &str, construct: &str) -> Option<RuleSpec> {
             required_correction: "Prefer `:protected` or `:private` access and mediate writes through the owning GenServer.",
             required_next_proof: "Confirm no external process mutates the ETS table directly.",
         }),
+        "elixir_ast_secret_log" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-SECRET-001",
+            category: "elixir-secret",
+            blocking: true,
+            default_message: "Logger call logs a potential secret, token, password, or credential value.",
+            forbidden_implication: "SecretLogged => SafeTelemetry",
+            required_correction: "Redact or omit secret fields before passing structured metadata or messages to `Logger`.",
+            required_next_proof: "Verify captured log output for the call path contains no raw secret values.",
+        }),
+        "elixir_ast_unbounded_inspect" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-SECRET-002",
+            category: "elixir-secret",
+            blocking: true,
+            default_message: "`inspect/1-2` is called without bounding `:limit`/`:printable_limit`, risking secret exposure or oversized output.",
+            forbidden_implication: "UnboundedInspect => RedactedBoundedOutput",
+            required_correction: "Pass explicit bounds (e.g., `limit:`/`printable_limit:`) or redact sensitive structs via a custom `Inspect` implementation.",
+            required_next_proof: "Verify oversized or sensitive terms are truncated/redacted when inspected.",
+        }),
+        "elixir_ast_http_err_leak" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-SECRET-003",
+            category: "elixir-secret",
+            blocking: true,
+            default_message: "HTTP error response leaks internal error details, exception text, or stacktrace to clients.",
+            forbidden_implication: "InternalErrorInHttpBody => SafeClientResponse",
+            required_correction: "Log detailed error context server-side and return a sanitized error code/message to HTTP callers.",
+            required_next_proof: "Add a controller/endpoint test asserting error responses omit internal details and stacktraces.",
+        }),
+        "elixir_ast_unsynced_rename" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-DUR-001",
+            category: "elixir-durability",
+            blocking: true,
+            default_message: "File rename is performed without syncing the target file and/or parent directory for crash durability.",
+            forbidden_implication: "UnsyncedRename => CrashDurableWrite",
+            required_correction: "Call `:file.sync/1` on the temporary file before rename and sync the parent directory after rename.",
+            required_next_proof: "Verify the write path checks `:file.sync/1` return values before and after `File.rename/2`.",
+        }),
+        "elixir_ast_dir_open_missing_directory_flag" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-DUR-002",
+            category: "elixir-durability",
+            blocking: true,
+            default_message: "Directory handle opened without the `:directory` flag before sync/fsync.",
+            forbidden_implication: "FileOpenWithoutDirectoryFlag => DirectorySynced",
+            required_correction: "Pass `:directory` (e.g., `[:read, :raw, :directory]`) when opening a directory for `:file.sync/1`.",
+            required_next_proof: "Verify the directory sync helper opens the directory fd with `:directory` and propagates errors.",
+        }),
+        "elixir_ast_swallowed_file_sync" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-DUR-003",
+            category: "elixir-durability",
+            blocking: true,
+            default_message: "Return value of `:file.sync/1` or `:file.datasync/1` is ignored or swallowed.",
+            forbidden_implication: "IgnoredFileSync => DurableCommit",
+            required_correction: "Match `:ok` explicitly and propagate `{:error, reason}` when `:file.sync/1` or `:file.datasync/1` fails.",
+            required_next_proof: "Add a test confirming sync failures abort the commit path and return an error.",
+        }),
+        "elixir_ast_crc_skip" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-DUR-004",
+            category: "elixir-durability",
+            blocking: true,
+            default_message: "Checksum/CRC verification is skipped or bypassed on stored/read data.",
+            forbidden_implication: "SkippedCrcCheck => IntegrityVerified",
+            required_correction: "Always verify the computed CRC/checksum against the stored value and fail closed on mismatch.",
+            required_next_proof: "Add a corruption test asserting bit-flipped records fail integrity verification.",
+        }),
+        "elixir_ast_infinity_call_timeout" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-WAIT-001",
+            category: "elixir-wait",
+            blocking: true,
+            default_message: "Call/await operation explicitly passes `:infinity` as its timeout.",
+            forbidden_implication: "InfinityCallTimeout => BoundedWait",
+            required_correction: "Replace `:infinity` with an explicit finite timeout and handle timeout errors/exits.",
+            required_next_proof: "Verify the caller fails with a bounded timeout when the callee does not respond.",
+        }),
+        "elixir_ast_global_trans_infinity" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-WAIT-002",
+            category: "elixir-wait",
+            blocking: true,
+            default_message: "`:global.trans/2-4` uses an unbounded retry count (`:infinity` or omitted default).",
+            forbidden_implication: "UnboundedGlobalTrans => BoundedLockAcquisition",
+            required_correction: "Pass an explicit finite retry bound to `:global.trans/4` and handle `:aborted` returns.",
+            required_next_proof: "Test lock contention and assert `:global.trans/4` returns `:aborted` within the retry bound.",
+        }),
+        "elixir_ast_unbounded_system_cmd" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-WAIT-003",
+            category: "elixir-wait",
+            blocking: false,
+            default_message: "`System.cmd/2-3` runs an external command without a timeout wrapper.",
+            forbidden_implication: "UnboundedSystemCmd => BoundedSubprocess",
+            required_correction: "Wrap external command execution in a task/port with an explicit timeout and termination on expiry.",
+            required_next_proof: "Verify a hanging subprocess is terminated and returns a timeout error.",
+        }),
+        "elixir_ast_gen_tcp_accept_unbounded" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-WAIT-004",
+            category: "elixir-wait",
+            blocking: false,
+            default_message: "`:gen_tcp.accept/1-2` blocks without a finite accept timeout.",
+            forbidden_implication: "UnboundedTcpAccept => ResponsiveAcceptor",
+            required_correction: "Pass a finite timeout to `:gen_tcp.accept/2` and handle `{:error, :timeout}` cleanly.",
+            required_next_proof: "Verify the acceptor loop handles `{:error, :timeout}` and shuts down promptly.",
+        }),
+        "elixir_ast_cast_sync_file_io" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-BP-001",
+            category: "elixir-backpressure",
+            blocking: true,
+            default_message: "`handle_cast/2` performs synchronous file I/O, risking unbounded mailbox growth.",
+            forbidden_implication: "SyncFileIoInCast => BoundedMailbox",
+            required_correction: "Use backpressured `handle_call/3` or delegate file I/O to a bounded worker pool.",
+            required_next_proof: "Verify slow disk writes exert backpressure instead of queuing unbounded casts.",
+        }),
+        "elixir_ast_uncapped_task_start" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-BP-002",
+            category: "elixir-backpressure",
+            blocking: false,
+            default_message: "Task is spawned directly without a bounded supervisor/pool concurrency cap.",
+            forbidden_implication: "UncappedTaskStart => BoundedConcurrency",
+            required_correction: "Route background work through a bounded `Task.Supervisor` with max concurrency or a worker pool.",
+            required_next_proof: "Confirm concurrent task count stays within the configured cap under load.",
+        }),
+        "elixir_ast_ets_list_prepend_rmw" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-BP-003",
+            category: "elixir-backpressure",
+            blocking: true,
+            default_message: "ETS read-modify-write prepends to an unbounded list value, causing lost updates and O(n) growth.",
+            forbidden_implication: "EtsListPrependRmw => BoundedAtomicUpdate",
+            required_correction: "Store individual entries keyed by composite/ordered keys or serialize bounded updates through an owning process.",
+            required_next_proof: "Verify concurrent writes do not lose entries and memory stays bounded.",
+        }),
+        "elixir_ast_infinity_retention_default" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-BP-004",
+            category: "elixir-backpressure",
+            blocking: true,
+            default_message: "Retention or TTL configuration defaults to `:infinity`, allowing unbounded storage growth.",
+            forbidden_implication: "InfinityRetentionDefault => BoundedStorage",
+            required_correction: "Set a finite default retention/TTL bound and require explicit opt-in for unlimited retention.",
+            required_next_proof: "Verify expired records are pruned under the default retention policy.",
+        }),
+        "elixir_ast_genserver_missing_handle_info_catchall" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-OTP-004",
+            category: "elixir-otp",
+            blocking: false,
+            default_message: "`GenServer` defines `handle_info/2` without a catch-all clause for unexpected messages.",
+            forbidden_implication: "PartialHandleInfo => CrashResilientGenServer",
+            required_correction: "Add a catch-all `def handle_info(_msg, state)` clause that logs unexpected messages safely and keeps state intact.",
+            required_next_proof: "Send an unexpected message to the GenServer in a test and verify it stays alive.",
+        }),
+        "elixir_ast_start_link_resource_open" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-OTP-005",
+            category: "elixir-otp",
+            blocking: true,
+            default_message: "`start_link/1-2` opens an external resource directly instead of inside `init/1` or `handle_continue/2`.",
+            forbidden_implication: "ResourceOpenInStartLink => SupervisedLifecycle",
+            required_correction: "Move resource acquisition into `init/1` or `handle_continue/2` inside the supervised process with cleanup in `terminate/2`.",
+            required_next_proof: "Verify resource handles are owned and closed by the started process lifecycle.",
+        }),
+        "elixir_ast_trap_exit_wildcard" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-OTP-006",
+            category: "elixir-otp",
+            blocking: true,
+            default_message: "Process traps exits with a wildcard `handle_info({:EXIT, _, _}, ...)` that swallows shutdown/error signals.",
+            forbidden_implication: "WildcardExitTrap => ControlledShutdown",
+            required_correction: "Match specific `{:EXIT, pid, reason}` patterns, propagate `:shutdown`/`:normal` properly, and handle unexpected exits explicitly.",
+            required_next_proof: "Test supervisor shutdown and unexpected child crash paths to verify proper exit handling.",
+        }),
+        "elixir_ast_unlinked_agent_start" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-OTP-007",
+            category: "elixir-otp",
+            blocking: false,
+            default_message: "`Agent.start/1-2` creates an unlinked process outside a supervision tree.",
+            forbidden_implication: "UnlinkedAgentStart => SupervisedProcess",
+            required_correction: "Use `Agent.start_link/1-2` under a supervisor so lifecycle and crash recovery are managed.",
+            required_next_proof: "Verify the Agent is linked to and restarted/terminated by its supervisor.",
+        }),
+        "elixir_ast_discarded_process_monitor" => Some(RuleSpec {
+            code: "ANTI-LLM-ELIXIR-OTP-008",
+            category: "elixir-otp",
+            blocking: true,
+            default_message: "Return value of `Process.monitor/1` or `:erlang.monitor/2` is discarded, preventing demonitoring and ref matching.",
+            forbidden_implication: "DiscardedMonitorRef => ManagedMonitorLifecycle",
+            required_correction: "Bind the returned monitor reference, match `:DOWN` messages against it, and call `Process.demonitor(ref, [:flush])` on cleanup.",
+            required_next_proof: "Verify the monitor ref is stored and flushed/demonitored when the watched operation finishes.",
+        }),
         _ => None,
     }
 }
@@ -388,6 +588,100 @@ mod tests {
 
         // 23 inputs map to 22 unique rule IDs (silent_rescue_ok and silent_catch_ok share HOLLOW-001).
         assert_eq!(distinct_codes.len(), 22);
+    }
+
+    #[test]
+    fn maps_ast_01_through_05_rules_to_unique_codes_with_proof_fields() {
+        let existing_codes: HashSet<&str> = [
+            "ANTI-LLM-ELIXIR-PARSE-001",
+            "ANTI-LLM-ELIXIR-HOLLOW-001",
+            "ANTI-LLM-ELIXIR-HOLLOW-002",
+            "ANTI-LLM-ELIXIR-CONTRACT-001",
+            "ANTI-LLM-ELIXIR-CONTRACT-002",
+            "ANTI-LLM-ELIXIR-CONTRACT-003",
+            "ANTI-LLM-ELIXIR-AUTH-001",
+            "ANTI-LLM-ELIXIR-AUTH-002",
+            "ANTI-LLM-ELIXIR-AUTH-003",
+            "ANTI-LLM-ELIXIR-ORACLE-001",
+            "ANTI-LLM-ELIXIR-ORACLE-002",
+            "ANTI-LLM-ELIXIR-ORACLE-003",
+            "ANTI-LLM-ELIXIR-ORACLE-004",
+            "ANTI-LLM-ELIXIR-ORACLE-005",
+            "ANTI-LLM-ELIXIR-DET-001",
+            "ANTI-LLM-ELIXIR-DET-002",
+            "ANTI-LLM-ELIXIR-TEST-001",
+            "ANTI-LLM-ELIXIR-TEST-002",
+            "ANTI-LLM-ELIXIR-TEST-003",
+            "ANTI-LLM-ELIXIR-OTP-001",
+            "ANTI-LLM-ELIXIR-OTP-002",
+            "ANTI-LLM-ELIXIR-OTP-003",
+        ]
+        .into_iter()
+        .collect();
+
+        let new_cases: &[(&str, &str)] = &[
+            // Secrets (AST-01)
+            ("elixir_ast_secret_log", "ANTI-LLM-ELIXIR-SECRET-001"),
+            ("elixir_ast_unbounded_inspect", "ANTI-LLM-ELIXIR-SECRET-002"),
+            ("elixir_ast_http_err_leak", "ANTI-LLM-ELIXIR-SECRET-003"),
+            // Durability (AST-02)
+            ("elixir_ast_unsynced_rename", "ANTI-LLM-ELIXIR-DUR-001"),
+            ("elixir_ast_dir_open_missing_directory_flag", "ANTI-LLM-ELIXIR-DUR-002"),
+            ("elixir_ast_swallowed_file_sync", "ANTI-LLM-ELIXIR-DUR-003"),
+            ("elixir_ast_crc_skip", "ANTI-LLM-ELIXIR-DUR-004"),
+            // Wait (AST-03)
+            ("elixir_ast_infinity_call_timeout", "ANTI-LLM-ELIXIR-WAIT-001"),
+            ("elixir_ast_global_trans_infinity", "ANTI-LLM-ELIXIR-WAIT-002"),
+            ("elixir_ast_unbounded_system_cmd", "ANTI-LLM-ELIXIR-WAIT-003"),
+            ("elixir_ast_gen_tcp_accept_unbounded", "ANTI-LLM-ELIXIR-WAIT-004"),
+            // Backpressure (AST-04)
+            ("elixir_ast_cast_sync_file_io", "ANTI-LLM-ELIXIR-BP-001"),
+            ("elixir_ast_uncapped_task_start", "ANTI-LLM-ELIXIR-BP-002"),
+            ("elixir_ast_ets_list_prepend_rmw", "ANTI-LLM-ELIXIR-BP-003"),
+            ("elixir_ast_infinity_retention_default", "ANTI-LLM-ELIXIR-BP-004"),
+            // OTP (AST-05)
+            ("elixir_ast_genserver_missing_handle_info_catchall", "ANTI-LLM-ELIXIR-OTP-004"),
+            ("elixir_ast_start_link_resource_open", "ANTI-LLM-ELIXIR-OTP-005"),
+            ("elixir_ast_trap_exit_wildcard", "ANTI-LLM-ELIXIR-OTP-006"),
+            ("elixir_ast_unlinked_agent_start", "ANTI-LLM-ELIXIR-OTP-007"),
+            ("elixir_ast_discarded_process_monitor", "ANTI-LLM-ELIXIR-OTP-008"),
+        ];
+
+        let mut new_codes = HashSet::new();
+
+        // Check direct kind emission and elixir_ast construct emission.
+        for &(rule_kind, expected_code) in new_cases {
+            let direct_diags = evaluate(&[make_obs(rule_kind, rule_kind, "direct msg")]);
+            assert_eq!(direct_diags.len(), 1, "direct kind failed for {rule_kind}");
+
+            let via_ast_diags = evaluate(&[make_obs("elixir_ast", rule_kind, "")]);
+            assert_eq!(via_ast_diags.len(), 1, "elixir_ast construct failed for {rule_kind}");
+
+            for diag in [&direct_diags[0], &via_ast_diags[0]] {
+                assert_eq!(diag.code, expected_code);
+                assert!(diag.code.starts_with("ANTI-LLM-ELIXIR-"));
+                assert!(
+                    !existing_codes.contains(diag.code.as_str()),
+                    "code collision with existing rule: {}",
+                    diag.code
+                );
+                assert!(
+                    !diag.required_correction.trim().is_empty(),
+                    "empty required_correction for {rule_kind}"
+                );
+                assert!(
+                    !diag.required_next_proof.trim().is_empty(),
+                    "empty required_next_proof for {rule_kind}"
+                );
+            }
+
+            assert!(
+                new_codes.insert(expected_code),
+                "duplicate code among new rules: {expected_code}"
+            );
+        }
+
+        assert_eq!(new_codes.len(), 20);
     }
 
     #[test]

@@ -1,9 +1,14 @@
 //! Native Elixir lexer, recursive-descent AST parser, and anti-cheat checks.
 
+pub mod checks_backpressure;
 pub mod checks_contract;
+pub mod checks_durability;
 pub mod checks_hollow;
 pub mod checks_oracle;
+pub mod checks_otp;
+pub mod checks_secrets;
 pub mod checks_test_otp;
+pub mod checks_wait;
 pub mod lexer;
 pub mod parser;
 pub mod types;
@@ -42,5 +47,10 @@ pub fn scan_elixir_ast(file_path: &str, src: &str) -> Vec<Observation> {
     obs.extend(checks_contract::check_contract(&ast));
     obs.extend(checks_oracle::check_oracle(&ast));
     obs.extend(checks_test_otp::check_test_otp(&ast));
+    obs.extend(checks_secrets::check_secrets(&ast));
+    obs.extend(checks_durability::check_durability(&ast));
+    obs.extend(checks_wait::check_wait(&ast));
+    obs.extend(checks_backpressure::check_backpressure(&ast));
+    obs.extend(checks_otp::check_otp(&ast));
     obs
 }
