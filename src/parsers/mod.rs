@@ -1,6 +1,7 @@
 pub mod cargo_lock;
 pub mod cargo_toml;
 pub mod contract;
+pub mod elixir_ast;
 pub mod fitness_report;
 pub mod ggen_toml;
 pub mod json_rpc;

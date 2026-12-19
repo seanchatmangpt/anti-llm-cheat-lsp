@@ -6,6 +6,7 @@ pub mod contract;
 pub mod dead_alt;
 pub mod declare_laws;
 pub mod determinism;
+pub mod elixir_ast_rules;
 pub mod elixir_secrets;
 pub mod ggen;
 pub mod hedge;

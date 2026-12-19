@@ -8,15 +8,15 @@ use crate::{
     diagnostics::AntiLlmDiagnostic,
     observations::Observation,
     parsers::{
-        cargo_lock, cargo_toml, contract, fitness_report, ggen_toml, json_rpc, markdown_claims,
-        receipt_json, refgraph, rust_tree_sitter, standing_index, tera_template, typescript,
-        typescript_ast,
+        cargo_lock, cargo_toml, contract, elixir_ast, fitness_report, ggen_toml, json_rpc,
+        markdown_claims, receipt_json, refgraph, rust_tree_sitter, standing_index, tera_template,
+        typescript, typescript_ast,
     },
     rules::{
         authority, backpressure, claims, complexity, contract as contract_rules, dead_alt,
-        declare_laws, determinism, elixir_secrets, ggen, hedge, hollow, lsp318, mutation,
-        ocel_rules, oracle, otp, placeholder, receipts, refgraph as refgraph_rules, routes,
-        rust_smells, standing, surface, test, trace, typescript as ts_rules,
+        declare_laws, determinism, elixir_ast_rules, elixir_secrets, ggen, hedge, hollow, lsp318,
+        mutation, ocel_rules, oracle, otp, placeholder, receipts, refgraph as refgraph_rules,
+        routes, rust_smells, standing, surface, test, trace, typescript as ts_rules,
         typescript_ast as ts_ast_rules, version, wait,
     },
 };
@@ -493,6 +493,7 @@ pub fn scan_file_with_content(filepath: &str, content: &str) -> Vec<Observation>
             obs.extend(wait::scan_elixir_wait(filepath, &content));
             obs.extend(backpressure::scan_elixir_backpressure(filepath, &content));
             obs.extend(otp::scan_elixir_otp(filepath, &content));
+            obs.extend(elixir_ast::scan_elixir_ast(filepath, &content));
             if filepath.starts_with("bench/")
                 || filepath.contains("/bench/")
                 || filepath.starts_with("benches/")
@@ -936,6 +937,7 @@ pub fn evaluate_diagnostics_with_config(
     diags.extend(wait::evaluate(obs));
     diags.extend(backpressure::evaluate(obs));
     diags.extend(otp::evaluate(obs));
+    diags.extend(elixir_ast_rules::evaluate(obs));
     diags.extend(placeholder::evaluate(obs, config));
     diags.extend(hedge::evaluate(obs, config));
     diags.extend(dead_alt::evaluate(obs, config));
