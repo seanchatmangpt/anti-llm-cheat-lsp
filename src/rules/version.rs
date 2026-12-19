@@ -43,6 +43,11 @@ fn is_valid_ipv4_cidr(s: &str) -> bool {
     parts.len() == 4 && parts.iter().all(|p| p.parse::<u8>().is_ok())
 }
 
+fn rfc_section_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"§\s*\d+(?:\.\d+)+").expect("rfc section regex"))
+}
+
 fn excluded_spans(line: &str) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = oid_arc_re()
         .find_iter(line)
@@ -54,6 +59,7 @@ fn excluded_spans(line: &str) -> Vec<(usize, usize)> {
             .filter(|m| is_valid_ipv4_cidr(m.as_str()))
             .map(|m| (m.start(), m.end())),
     );
+    spans.extend(rfc_section_re().find_iter(line).map(|m| (m.start(), m.end())));
     spans
 }
 
@@ -501,5 +507,23 @@ serde = { version = "11.5.1" }
             .map(|d| d.code)
             .collect();
         assert_eq!(codes, vec!["ANTI-LLM-VERSION-001"]);
+    }
+
+    #[test]
+    fn excludes_rfc_section_citations() {
+        let content = r#"
+# RFC 9110 §12.5.1: most specific matching media range governs `q`.
+# See §9.1.1 and § 12.5.1 for details.
+"#;
+        assert!(
+            diag_codes("lib/smalt/servengine_sim/spa_fallback_trap.ex", content).is_empty(),
+            "RFC section citations must not trigger VERSION-004"
+        );
+        // Real bad CalVer on the same line as an RFC citation must still fire.
+        let mixed = r#"# RFC 9110 §12.5.1; version = "20.5.1""#;
+        assert_eq!(
+            diag_codes("src/lib.rs", mixed),
+            vec!["ANTI-LLM-VERSION-004"]
+        );
     }
 }

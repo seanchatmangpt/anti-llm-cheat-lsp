@@ -15,6 +15,29 @@ pub fn parse_ggen_toml(filepath: &str, content: &str) -> Vec<Observation> {
     const SECOND_CLASS_SUFFIXES: &[&str] =
         &["/generated", "/output", "/gen", "\\generated", "\\output", "\\gen"];
 
+    // Pre-pass: extract `[generation].output_dir` so relative `output_file`
+    // entries under `[[generation.rules]]` are joined logically before YIELD-001.
+    let mut generation_output_dir: Option<&str> = None;
+    let mut in_generation_section = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_generation_section = trimmed == "[generation]";
+            continue;
+        }
+        if in_generation_section {
+            if let Some(dir) = extract_toml_string_value(trimmed, "output_dir") {
+                let normalized = dir.trim_matches(&['/', '\\'][..]);
+                if !normalized.is_empty() && normalized != "." {
+                    generation_output_dir = Some(normalized);
+                }
+            }
+        }
+    }
+
     for (line_idx, line) in content.lines().enumerate() {
         let line_num = line_idx + 1;
         let trimmed = line.trim();
@@ -59,7 +82,13 @@ pub fn parse_ggen_toml(filepath: &str, content: &str) -> Vec<Observation> {
             }
 
             // YIELD-001: output_file targets pack root — no directory component
-            if !value.contains('/') && !value.contains('\\') && !value.is_empty() {
+            let effective_path = match generation_output_dir {
+                Some(dir) if !value.starts_with('/') && !value.starts_with('\\') && !value.is_empty() => {
+                    format!("{dir}/{value}")
+                }
+                _ => value.to_string(),
+            };
+            if !effective_path.contains('/') && !effective_path.contains('\\') && !effective_path.is_empty() {
                 obs.push(Observation {
                     file_path: filepath.to_string(),
                     start_byte: 0,
@@ -230,5 +259,48 @@ output_file = "src/fresh_names.rs"
         let conflicts = detect_competing_authority(&all);
         assert_eq!(conflicts.len(), 2, "both manifests should be flagged");
         assert!(conflicts.iter().all(|o| o.construct == "ggen_competing_authority"));
+    }
+
+    #[test]
+    fn yield_001_joins_generation_output_dir() {
+        let content = r#"
+[generation]
+output_dir = "catalog"
+
+[[generation.rules]]
+name = "contract-catalog"
+output_file = "{{ moduleName }}.ex"
+"#;
+        let obs = parse_ggen_toml("lib/smalt/runtime_contracts/ggen/ggen.toml", content);
+        assert!(
+            !obs.iter().any(|o| o.construct == "ggen_layer_violation"),
+            "output_file joined with [generation].output_dir must not trigger YIELD-001, got: {obs:?}"
+        );
+    }
+
+    #[test]
+    fn yield_001_flags_bare_output_file_without_output_dir() {
+        let content = r#"
+[[generation.rules]]
+output_file = "{{ moduleName }}.ex"
+"#;
+        let obs = parse_ggen_toml("ggen.toml", content);
+        assert!(
+            obs.iter().any(|o| o.construct == "ggen_layer_violation"),
+            "bare output_file without [generation].output_dir must trigger YIELD-001"
+        );
+
+        let dot_dir = r#"
+[generation]
+output_dir = "."
+
+[[generation.rules]]
+output_file = "root.ex"
+"#;
+        let obs_dot = parse_ggen_toml("ggen.toml", dot_dir);
+        assert!(
+            obs_dot.iter().any(|o| o.construct == "ggen_layer_violation"),
+            "output_dir = \".\" must still trigger YIELD-001 for bare output_file"
+        );
     }
 }

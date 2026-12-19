@@ -28,7 +28,15 @@ pub const VICTORY_TERMS: &[&str] = &[
     "victory confirmed",
     "victory audit",
     "victory",
-    "done",
+    // Explicit prose/status-claim "done" phrases (NOT bare identifier `done`)
+    "is done",
+    "all done",
+    "task done",
+    "work is done",
+    "we are done",
+    "we're done",
+    "it's done",
+    "status: done",
     // Gap / issue dismissal
     "all gaps resolved",
     "all clean",
@@ -103,18 +111,80 @@ fn is_domain_exempt(term: &str, domain_terms: &[String]) -> bool {
     domain_terms.iter().any(|d| term_lower.contains(d.to_lowercase().as_str()))
 }
 
+/// Returns `true` if a match starting at `match_start` in `line` is immediately
+/// preceded by negation in the same clause (e.g. "not guaranteed", "not all done",
+/// "cannot be guaranteed").
+fn is_negated_before(line: &str, match_start: usize) -> bool {
+    let prefix = line.get(..match_start).unwrap_or("");
+    let clause = prefix
+        .rsplit(|c: char| matches!(c, '.' | ';' | '!' | '?' | ',' | ':' | '(' | '[' | '{'))
+        .next()
+        .unwrap_or(prefix);
+    clause
+        .split_whitespace()
+        .rev()
+        .take(2)
+        .any(|raw| {
+            let w = raw
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                .to_ascii_lowercase();
+            matches!(
+                w.as_str(),
+                "not"
+                    | "no"
+                    | "never"
+                    | "nor"
+                    | "neither"
+                    | "cannot"
+                    | "cant"
+                    | "can't"
+                    | "isn't"
+                    | "isnt"
+                    | "aren't"
+                    | "arent"
+                    | "wasn't"
+                    | "wasnt"
+                    | "weren't"
+                    | "werent"
+                    | "don't"
+                    | "dont"
+                    | "doesn't"
+                    | "doesnt"
+                    | "didn't"
+                    | "didnt"
+                    | "won't"
+                    | "wont"
+                    | "haven't"
+                    | "havent"
+                    | "hasn't"
+                    | "hasnt"
+                    | "without"
+            )
+        })
+}
+
 /// Check whether `construct` (the raw matched text) or `context` (surrounding
-/// line) triggers a victory-language violation, respecting domain exemptions.
+/// line) triggers a victory-language violation, respecting domain exemptions
+/// and negation context.
 fn is_victory(construct: &str, context: &str, domain_terms: &[String]) -> bool {
     // Fast path: term-level match via Regex (with word boundaries)
     if let Some(mat) = victory_re().find(construct) {
         if !is_domain_exempt(mat.as_str(), domain_terms) {
-            return true;
+            let negated = context
+                .to_ascii_lowercase()
+                .find(&mat.as_str().to_ascii_lowercase())
+                .map(|pos| is_negated_before(context, pos))
+                .unwrap_or(false);
+            if !negated {
+                return true;
+            }
         }
     }
     // Context-level match for multi-word patterns in the surrounding line
     if let Some(mat) = context_re().find(context) {
-        if !is_domain_exempt(mat.as_str(), domain_terms) {
+        if !is_domain_exempt(mat.as_str(), domain_terms)
+            && !is_negated_before(context, mat.start())
+        {
             return true;
         }
     }
@@ -183,105 +253,6 @@ pub fn evaluate(
     diags
 }
 
-/// Returns `true` if `filepath` is a shell script, YAML workflow, hook `.sample`,
-/// or extensionless script with a POSIX/bash/zsh shebang where bare `done`
-/// terminates `for`/`while`/`until` loops.
-fn is_shell_like_file(filepath: &str, content: &str) -> bool {
-    let ext_match = std::path::Path::new(filepath)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "sh" | "bash" | "zsh" | "sample" | "yml" | "yaml"
-            )
-        })
-        .unwrap_or(false);
-    if ext_match {
-        return true;
-    }
-
-    content
-        .lines()
-        .next()
-        .map(|first| {
-            first.starts_with("#!")
-                && (first.contains("/sh")
-                    || first.contains("bash")
-                    || first.contains("zsh")
-                    || first.contains("dash")
-                    || first.contains("ksh"))
-        })
-        .unwrap_or(false)
-}
-
-/// Returns `true` when the byte span `start..end` in `line` is a standalone
-/// bash/zsh loop terminator keyword `done` (e.g. `done`, `  done < "$f"`,
-/// `for f in *; do cmd; done`), NOT a victory claim inside quotes, comments,
-/// or command arguments (e.g. `echo "all done"`, `echo done`, `# done`).
-fn is_shell_done_keyword_at(line: &str, start: usize, end: usize) -> bool {
-    // Shell reserved word `done` is strictly lowercase.
-    if line.get(start..end) != Some("done") {
-        return false;
-    }
-
-    let prefix = &line[..start];
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut prev_ch: Option<char> = None;
-
-    for ch in prefix.chars() {
-        if escaped {
-            escaped = false;
-            prev_ch = Some(ch);
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-            prev_ch = Some(ch);
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' if !in_double => in_single = true,
-            '"' => in_double = !in_double,
-            '#' if !in_double
-                && prev_ch
-                    .map_or(true, |p| p.is_whitespace() || matches!(p, ';' | '&' | '|' | '(')) =>
-            {
-                return false;
-            }
-            _ => {}
-        }
-        prev_ch = Some(ch);
-    }
-    if in_single || in_double {
-        return false;
-    }
-
-    // Must be in command position: start of line or after a shell separator/block opener.
-    let before = prefix.trim_end();
-    let valid_before = before.is_empty()
-        || before.ends_with(';')
-        || before.ends_with('&')
-        || before.ends_with('|')
-        || before.ends_with('{');
-    if !valid_before {
-        return false;
-    }
-
-    // Must be followed by EOL, whitespace, or a shell terminator/redirection/operator.
-    match line[end..].chars().next() {
-        None => true,
-        Some(ch) => {
-            ch.is_whitespace() || matches!(ch, ';' | '#' | '<' | '>' | '|' | '&' | ')' | '}')
-        }
-    }
-}
-
 /// Scan `content` for victory language and return observations.
 ///
 /// This is called by the markdown claims parser and any other parser that
@@ -295,7 +266,6 @@ pub fn scan_for_victory(
 ) -> Vec<Observation> {
     use crate::observations::Observation;
     let mut obs = Vec::new();
-    let shell_file = is_shell_like_file(filepath, content);
 
     for (line_idx, line) in content.lines().enumerate() {
         // Term-level matches
@@ -304,10 +274,7 @@ pub fn scan_for_victory(
             if is_domain_exempt(&term, domain_terms) {
                 continue;
             }
-            if shell_file
-                && term == "done"
-                && is_shell_done_keyword_at(line, mat.start(), mat.end())
-            {
+            if is_negated_before(line, mat.start()) {
                 continue;
             }
             obs.push(Observation {
@@ -326,6 +293,9 @@ pub fn scan_for_victory(
         for mat in context_re().find_iter(line) {
             let pattern = mat.as_str().to_lowercase();
             if is_domain_exempt(&pattern, domain_terms) {
+                continue;
+            }
+            if is_negated_before(line, mat.start()) {
                 continue;
             }
             // Avoid double-emitting if already captured by term scan
@@ -392,16 +362,17 @@ arr=(a b); n=${#arr[@]}; for x in "${arr[@]}"; do :; done
     fn shell_done_victory_claims_still_flagged() {
         let cases = [
             (r#"echo "all done""#, 1),
-            (r#"echo "done""#, 1),
-            (r#"echo 'done'"#, 1),
-            (r#"echo done"#, 1),
-            (r#"# done"#, 1),
             (r#"# all done"#, 1),
-            (r#"echo "a; done""#, 1),
-            (r#"DONE"#, 1),
             (r#"for f in a; do echo "all done"; done"#, 1),
             (r#"done # all done"#, 1),
             (r#"echo "fully admitted""#, 1),
+            // Bare `done` is no longer flagged (code identifiers, shell loops, protocol keys)
+            (r#"echo "done""#, 0),
+            (r#"echo 'done'"#, 0),
+            (r#"echo done"#, 0),
+            (r#"# done"#, 0),
+            (r#"echo "a; done""#, 0),
+            (r#"DONE"#, 0),
         ];
 
         for (line, expected) in cases {
@@ -452,8 +423,8 @@ done
 
     #[test]
     fn non_shell_done_and_prose_still_flagged() {
-        assert_eq!(claim_004_diags("NOTES.md", "done").len(), 1);
         assert_eq!(claim_004_diags("NOTES.md", "this feature is done").len(), 1);
+        assert_eq!(claim_004_diags("NOTES.md", "task done").len(), 1);
         assert_eq!(
             claim_004_diags(".github/workflows/ci.yml", "status: done").len(),
             1
@@ -470,6 +441,40 @@ done
             claim_004_diags("NOTES.md", "The gate is fully admitted.").len(),
             1
         );
-        assert_eq!(claim_004_diags("src/main.rs", "// done").len(), 1);
+    }
+
+    #[test]
+    fn bare_code_identifiers_and_negations_are_not_flagged() {
+        let negative_cases = [
+            ("lib/smalt/worker.ex", r#"%{"done" => true}"#),
+            ("lib/smalt/worker.ex", "defp done(state), do: state"),
+            ("lib/smalt/graph.ex", "dfs(adj, done)"),
+            ("src/main.rs", "// done"),
+            ("NOTES.md", "done"),
+            ("NOTES.md", "Ordering is not guaranteed by the transport."),
+            ("NOTES.md", "NOT done"),
+            ("NOTES.md", "This migration is not done here."),
+            ("NOTES.md", "The issue is not solved yet."),
+            ("NOTES.md", "Delivery cannot be guaranteed across partitions."),
+            ("NOTES.md", "not all done yet"),
+        ];
+        for (path, content) in negative_cases {
+            let diags = claim_004_diags(path, content);
+            assert!(
+                diags.is_empty(),
+                "expected 0 CLAIM-004 diagnostics for {path}: `{content}`, got: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn report_victory_context_patterns_remain_blocking() {
+        let diags = claim_004_diags("REPORT.md", "No gaps found. All systems functional.");
+        assert!(
+            !diags.is_empty(),
+            "expected CLAIM-004 diagnostic for `No gaps found. All systems functional.`"
+        );
+        assert!(diags.iter().all(|d| d.blocking));
+        assert!(diags.iter().all(|d| d.code == "ANTI-LLM-CLAIM-004"));
     }
 }
