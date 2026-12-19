@@ -241,14 +241,15 @@ impl ElixirAst {
     /// modules, and function `rescue`/`catch`/`else` lists.
     pub fn all_clauses(&self, kind: &str) -> Vec<&Clause> {
         let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for clause in &self.top_level_clauses {
-            if clause.kind == kind {
+            if clause.kind == kind && seen.insert((clause.span.start_byte, clause.span.end_byte)) {
                 out.push(clause);
             }
         }
         for module in self.all_modules() {
             for clause in &module.clauses {
-                if clause.kind == kind {
+                if clause.kind == kind && seen.insert((clause.span.start_byte, clause.span.end_byte)) {
                     out.push(clause);
                 }
             }
@@ -260,7 +261,7 @@ impl ElixirAst {
                 .chain(func.catches.iter())
                 .chain(func.else_clauses.iter())
             {
-                if clause.kind == kind {
+                if clause.kind == kind && seen.insert((clause.span.start_byte, clause.span.end_byte)) {
                     out.push(clause);
                 }
             }

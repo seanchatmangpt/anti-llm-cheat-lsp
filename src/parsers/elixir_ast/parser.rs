@@ -97,7 +97,7 @@ impl Parser {
                     );
                     i += 1;
                 }
-                TokenKind::Keyword(kw) if kw == "end" => {
+                TokenKind::Keyword(kw) if kw == "end" && !prev_is_dot(tokens, i) => {
                     self.push_error("unexpected 'end' without matching 'do' or 'fn'", tok.span);
                     i += 1;
                 }
@@ -180,7 +180,7 @@ impl Parser {
                     );
                     i += 1;
                 }
-                TokenKind::Keyword(kw) if kw == "end" => {
+                TokenKind::Keyword(kw) if kw == "end" && !prev_is_dot(tokens, i) => {
                     self.push_error("unexpected 'end' without matching 'do' or 'fn'", tok.span);
                     i += 1;
                 }
@@ -808,6 +808,30 @@ impl Parser {
         };
 
         let mut next_i = i;
+        // defimpl Protocol, for: Target do ... end (including list targets like `[Integer, Float]`)
+        if matches!(tokens.get(kw_idx).map(|t| as_word(&t.kind)), Some(Some("defimpl")))
+            && matches!(tokens.get(next_i).map(|t| &t.kind), Some(TokenKind::Comma))
+        {
+            let mut scan = skip_newlines(tokens, next_i + 1);
+            if matches!(tokens.get(scan).map(|t| &t.kind), Some(TokenKind::KwKey(k)) if k == "for") {
+                scan = skip_newlines(tokens, scan + 1);
+                let mut bdepth: usize = 0;
+                while let Some(t) = tokens.get(scan) {
+                    match &t.kind {
+                        TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => bdepth += 1,
+                        TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                            bdepth = bdepth.saturating_sub(1);
+                        }
+                        TokenKind::Comma if bdepth == 0 => break,
+                        TokenKind::Keyword(k) if bdepth == 0 && k == "do" => break,
+                        TokenKind::Newline if bdepth == 0 => break,
+                        _ => {}
+                    }
+                    scan += 1;
+                }
+                next_i = skip_newlines(tokens, scan);
+            }
+        }
         let body_sections: Vec<BlockSection<'_>>;
 
         if matches!(
@@ -954,12 +978,14 @@ impl Parser {
 
         let arity = args_raw.len();
 
-        // Optional `when <guard>`.
+        // Optional `when <guard>` (allow newlines before `when` for multi-line signatures).
         let mut guard_raw = None;
+        let guard_probe = skip_newlines(tokens, i);
         if matches!(
-            tokens.get(i).map(|t| as_word(&t.kind)),
+            tokens.get(guard_probe).map(|t| as_word(&t.kind)),
             Some(Some("when"))
         ) {
+            i = guard_probe;
             let guard_start = i + 1;
             let guard_end = find_guard_end(tokens, guard_start);
             let guard_slice = tokens.get(guard_start..guard_end).unwrap_or(&[]);
@@ -1574,7 +1600,7 @@ fn is_defmodule_at(tokens: &[Token], idx: usize) -> bool {
     !prev_is_dot(tokens, idx)
         && matches!(
             tokens.get(idx).map(|t| as_word(&t.kind)),
-            Some(Some("defmodule"))
+            Some(Some("defmodule" | "defprotocol" | "defimpl"))
         )
 }
 
@@ -2202,6 +2228,7 @@ fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut paren_depth: usize = 0;
+    let mut bitstring_depth: usize = 0;
     let mut block_depth: usize = 0;
 
     for (i, tok) in trimmed.iter().enumerate() {
@@ -2210,17 +2237,27 @@ fn split_top_level_commas(tokens: &[Token]) -> Vec<&[Token]> {
             TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
                 paren_depth = paren_depth.saturating_sub(1);
             }
+            TokenKind::Op(op) if op == "<<" => bitstring_depth += 1,
+            TokenKind::Op(op) if op == ">>" => {
+                bitstring_depth = bitstring_depth.saturating_sub(1);
+            }
             TokenKind::Keyword(k)
-                if paren_depth == 0 && (k == "do" || k == "fn") && !prev_is_dot(trimmed, i) =>
+                if paren_depth == 0
+                    && bitstring_depth == 0
+                    && (k == "do" || k == "fn")
+                    && !prev_is_dot(trimmed, i) =>
             {
                 block_depth += 1;
             }
             TokenKind::Keyword(k)
-                if paren_depth == 0 && k == "end" && !prev_is_dot(trimmed, i) =>
+                if paren_depth == 0
+                    && bitstring_depth == 0
+                    && k == "end"
+                    && !prev_is_dot(trimmed, i) =>
             {
                 block_depth = block_depth.saturating_sub(1);
             }
-            TokenKind::Comma if paren_depth == 0 && block_depth == 0 => {
+            TokenKind::Comma if paren_depth == 0 && bitstring_depth == 0 && block_depth == 0 => {
                 let part = trim_edge_newlines(trimmed.get(start..i).unwrap_or(&[]));
                 if !part.is_empty() {
                     out.push(part);

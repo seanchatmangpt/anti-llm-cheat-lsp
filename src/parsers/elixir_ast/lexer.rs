@@ -72,6 +72,9 @@ impl<'a> Lexer<'a> {
                 self.emit(TokenKind::Newline, start);
                 continue;
             }
+            if ch == '?' && self.try_scan_char_literal() {
+                continue;
+            }
             if self.try_scan_quoted_or_heredoc() {
                 continue;
             }
@@ -180,6 +183,66 @@ impl<'a> Lexer<'a> {
             }
             self.advance_char();
         }
+    }
+
+    /// Scans Elixir codepoint/char literals like `?a`, `?\s`, `?\n`, `?"`, `?#`, `?\\`, `?\x1f`, `?\u{1F600}`.
+    fn try_scan_char_literal(&mut self) -> bool {
+        let start = self.mark();
+        let next_pos = self.pos.saturating_add(1);
+        let Some(next_ch) = self.src.get(next_pos..).and_then(|s| s.chars().next()) else {
+            return false;
+        };
+        // Whitespace right after `?` is not a char literal (e.g., `?` operator or error).
+        if matches!(next_ch, ' ' | '\t' | '\n' | '\r') {
+            return false;
+        }
+        self.advance_char(); // '?'
+        if next_ch == '\\' {
+            self.advance_char(); // '\\'
+            if let Some(esc) = self.peek_char() {
+                self.advance_char();
+                if esc == 'x' {
+                    if self.peek_byte() == Some(b'{') {
+                        while let Some(c) = self.peek_char() {
+                            self.advance_char();
+                            if c == '}' {
+                                break;
+                            }
+                        }
+                    } else {
+                        for _ in 0..2 {
+                            if self.peek_byte().is_some_and(|b| b.is_ascii_hexdigit()) {
+                                self.advance_char();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                } else if esc == 'u' {
+                    if self.peek_byte() == Some(b'{') {
+                        while let Some(c) = self.peek_char() {
+                            self.advance_char();
+                            if c == '}' {
+                                break;
+                            }
+                        }
+                    } else {
+                        for _ in 0..4 {
+                            if self.peek_byte().is_some_and(|b| b.is_ascii_hexdigit()) {
+                                self.advance_char();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.advance_char();
+        }
+        let raw = self.src.get(start.0..self.pos).unwrap_or("?").to_owned();
+        self.emit(TokenKind::IntLit(raw), start);
+        true
     }
 
     fn try_scan_quoted_or_heredoc(&mut self) -> bool {
@@ -863,7 +926,7 @@ impl<'a> Lexer<'a> {
             "..//", // 3-char
             "===", "!==", "<<<", ">>>", "...", "<|>", // 2-char
             "|>", "->", "<-", "\\\\", "::", "<>", "++", "--", "==", "!=", "<=", ">=", "&&", "||",
-            "=~", "..", "//", "=>", "~>", "<~", // 1-char
+            "=~", "..", "//", "=>", "~>", "<~", "<<", ">>", // 1-char
             "+", "-", "*", "/", "=", "&", "@", ".", ":", "!", "<", ">", "|", "^", "~", "?",
         ];
 

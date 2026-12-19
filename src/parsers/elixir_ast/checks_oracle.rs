@@ -146,13 +146,21 @@ fn check_unsorted_mapset_to_list(ast: &ElixirAst, funcs: &[&FuncDef], obs: &mut 
     }
 }
 
+fn is_discarded_unresolved_pattern(pattern: &str) -> bool {
+    let (toks, _) = lexer::tokenize(pattern);
+    toks.iter().any(|t| match &t.kind {
+        TokenKind::Ident(s) => s == "_unresolved" || (s.starts_with("_unresolved") && s.ends_with("s")) || s.starts_with("_unresolved_"),
+        _ => false,
+    })
+}
+
 fn check_discarded_unresolved_clauses(
     ast: &ElixirAst,
     clauses: &[&Clause],
     obs: &mut Vec<Observation>,
 ) {
     for clause in clauses {
-        if clause.pattern.contains("_unresolved") {
+        if is_discarded_unresolved_pattern(&clause.pattern) {
             let context = format!("{} -> {}", clause.pattern.trim(), clause.body_text.trim());
             obs.push(make_obs(
                 ast,
