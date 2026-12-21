@@ -7752,6 +7752,7 @@ pub mod checks_wait {
         let (construct, timeout_idx) = match (call.receiver.as_deref(), call.name.as_str()) {
             (Some("GenServer"), "call") => ("GenServer.call", 2),
             (Some("Task"), "await") => ("Task.await", 1),
+            (Some("Task"), "await_many") => ("Task.await_many", 1),
             (Some(":gen_statem"), "call") => (":gen_statem.call", 2),
             _ => return,
         };
@@ -7925,18 +7926,21 @@ pub mod checks_wait {
                 // Positive controls
                 call(Some("GenServer"), "call", &["pid", ":ping", ":infinity"], 1),
                 call(Some("Task"), "await", &["task", ":infinity"], 2),
-                call(Some(":gen_statem"), "call", &["pid", ":ev", ":infinity"], 3),
+                call(Some("Task"), "await_many", &["tasks", ":infinity"], 3),
+                call(Some(":gen_statem"), "call", &["pid", ":ev", ":infinity"], 4),
                 // Negative controls (finite timeout, omitted default timeout, or :infinity as request)
-                call(Some("GenServer"), "call", &["pid", ":ping", "5_000"], 4),
-                call(Some("GenServer"), "call", &["pid", ":infinity"], 5),
-                call(Some("Task"), "await", &["task", "5_000"], 6),
-                call(Some("Task"), "await", &["task"], 7),
-                call(Some(":gen_statem"), "call", &["pid", ":ev", "1_000"], 8),
-                call(Some(":gen_statem"), "call", &["pid", ":infinity"], 9),
+                call(Some("GenServer"), "call", &["pid", ":ping", "5_000"], 5),
+                call(Some("GenServer"), "call", &["pid", ":infinity"], 6),
+                call(Some("Task"), "await", &["task", "5_000"], 7),
+                call(Some("Task"), "await", &["task"], 8),
+                call(Some("Task"), "await_many", &["tasks", "5_000"], 9),
+                call(Some("Task"), "await_many", &["tasks"], 10),
+                call(Some(":gen_statem"), "call", &["pid", ":ev", "1_000"], 11),
+                call(Some(":gen_statem"), "call", &["pid", ":infinity"], 12),
             ];
 
             let obs = check_wait(&ast);
-            assert_eq!(lines_for(&obs, "elixir_ast_infinity_call_timeout"), vec![1, 2, 3]);
+            assert_eq!(lines_for(&obs, "elixir_ast_infinity_call_timeout"), vec![1, 2, 3, 4]);
         }
 
         #[test]
@@ -8027,6 +8031,31 @@ pub mod checks_wait {
                 lines_for(&obs, "elixir_ast_gen_tcp_accept_unbounded"),
                 vec![1, 2]
             );
+        }
+
+        #[test]
+        fn scan_elixir_ast_wait_001_regression_through_parser_and_rules() {
+            let src = r#"
+defmodule Worker do
+  def fetch(pid, task) do
+    GenServer.call(pid, :ping, :infinity)
+    Task.await(task, :infinity)
+    Task.await_many([task], :infinity)
+    GenServer.call(pid, :ping, 5_000)
+    GenServer.call(pid, :infinity)
+    Task.await(task, 5_000)
+    Task.await_many([task], 5_000)
+  end
+end
+"#;
+            let obs = crate::parsers::elixir_ast::scan_elixir_ast("lib/worker.ex", src);
+            let diags = crate::rules::core_rules::elixir_ast_rules::evaluate(&obs);
+            let wait_001: Vec<(usize, bool)> = diags
+                .iter()
+                .filter(|d| d.code == "ANTI-LLM-ELIXIR-WAIT-001")
+                .map(|d| (d.line, d.blocking))
+                .collect();
+            assert_eq!(wait_001, vec![(4, true), (5, true), (6, true)]);
         }
     }
 }
