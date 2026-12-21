@@ -1,3 +1,5 @@
+> **ARCHIVED:** Consolidated into [`seanchatmangpt/anti-cheat`](https://github.com/seanchatmangpt/anti-cheat). Retained read-only as rollback history.
+
 # anti-llm-cheat-lsp
 
 `anti-llm-cheat-lsp` is a Rust LSP server and directory scanner that detects LLM-generated
